@@ -160,8 +160,7 @@ export default function App(): React.JSX.Element {
   const [delegations, setDelegations] = useState<
     Record<string, DelegationState>
   >({})
-  const [activeRunId, setActiveRunId] = useState<string | null>(null)
-  const [agentSelectionBusy, setAgentSelectionBusy] = useState(false)
+  const [activeRuns, setActiveRuns] = useState<Record<string, string>>({})
   const [syncingModels, setSyncingModels] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('providers')
@@ -176,6 +175,11 @@ export default function App(): React.JSX.Element {
   const currentSession = useMemo(
     () => sessions.find((session) => session.id === currentId) ?? null,
     [sessions, currentId]
+  )
+  const activeRunId = currentId ? (activeRuns[currentId] ?? null) : null
+  const runningSessionIds = useMemo(
+    () => new Set(Object.keys(activeRuns)),
+    [activeRuns]
   )
 
   const showToast = useCallback((type: Toast['type'], text: string) => {
@@ -297,6 +301,23 @@ export default function App(): React.JSX.Element {
     const unsubscribe = window.hui.chat.onEvent((event) => {
       if (event.runId === event.rootRunId) {
         setSessions((previous) => applySessionRunEvent(previous, event))
+        if (event.type === 'run-start') {
+          setActiveRuns((previous) => ({
+            ...previous,
+            [event.rootSessionId]: event.runId
+          }))
+        } else if (
+          event.type === 'run-complete' ||
+          event.type === 'run-cancelled' ||
+          event.type === 'run-error'
+        ) {
+          setActiveRuns((previous) => {
+            if (previous[event.rootSessionId] !== event.runId) return previous
+            const next = { ...previous }
+            delete next[event.rootSessionId]
+            return next
+          })
+        }
       }
       if (event.rootSessionId !== currentIdRef.current) return
       if (event.type === 'message-appended') {
@@ -394,7 +415,6 @@ export default function App(): React.JSX.Element {
         return
       }
       if (event.type === 'run-start') {
-        setActiveRunId(event.runId)
         setComputerGrant(null)
         setMessages((previous) => [...previous, event.userMessage])
         return
@@ -416,19 +436,16 @@ export default function App(): React.JSX.Element {
         return
       }
       if (event.type === 'run-complete') {
-        setActiveRunId((previous) => (previous === event.runId ? null : previous))
         setComputerGrant(null)
         void window.hui.sessions.list().then(setSessions)
         return
       }
       if (event.type === 'run-cancelled') {
-        setActiveRunId((previous) => (previous === event.runId ? null : previous))
         setComputerGrant(null)
         showToast('info', '已停止生成')
         return
       }
       if (event.type === 'run-error') {
-        setActiveRunId((previous) => (previous === event.runId ? null : previous))
         setComputerGrant(null)
         showToast('error', event.error)
         void window.hui.sessions.list().then(setSessions)
@@ -732,7 +749,6 @@ export default function App(): React.JSX.Element {
         return
       }
       agentSelectionBusyRef.current = true
-      setAgentSelectionBusy(true)
       setSelectedAgentId(agentProfileId)
       setView('chat')
       currentIdRef.current = null
@@ -743,7 +759,6 @@ export default function App(): React.JSX.Element {
         await createSessionForAgent(agentProfileId)
       } finally {
         agentSelectionBusyRef.current = false
-        setAgentSelectionBusy(false)
       }
     },
     [
@@ -823,7 +838,10 @@ export default function App(): React.JSX.Element {
           text,
           attachmentIds
         })
-        setActiveRunId(result.runId)
+        setActiveRuns((previous) => ({
+          ...previous,
+          [sessionId]: result.runId
+        }))
         return true
       } catch (error) {
         showToast('error', errorMessage(error))
@@ -945,7 +963,7 @@ export default function App(): React.JSX.Element {
         selectedAgentId={selectedAgentId}
         defaultWorkspacePath={settings.workspacePath}
         currentId={currentId}
-        busy={Boolean(activeRunId) || agentSelectionBusy}
+        runningSessionIds={runningSessionIds}
         canCreate={canCreateSession}
         canCreateFolder={selectedAgentId === null}
         computerActive={view === 'computer'}

@@ -8,6 +8,7 @@ import { ComputerManager } from '../../src/main/computer/computer-manager'
 import {
   MAX_COMPUTER_ACTIONS,
   classifyComputerRisk,
+  countEffectiveComputerActions,
   evaluateExpectations,
   normalizeCoordinate,
   requiresComputerApproval,
@@ -110,10 +111,19 @@ describe('computer actions', () => {
       validateComputerActInput({
         actions: [
           { type: 'click', x: 0.2, y: 0.1, targetLabel: '搜索框' },
+          { type: 'wait', ms: 350 },
           { type: 'type', text: '冰消珊瑚' }
         ]
       })
-    ).toHaveLength(2)
+    ).toHaveLength(3)
+    expect(() =>
+      validateComputerActInput({
+        actions: [
+          { type: 'wait', ms: 350 },
+          { type: 'type', text: '冰消珊瑚' }
+        ]
+      })
+    ).toThrow(/先点击或聚焦/)
     expect(
       validateComputerActions([{ type: 'type', text: '手动输入' }])
     ).toHaveLength(1)
@@ -131,6 +141,28 @@ describe('computer actions', () => {
     expect(summary).toContain('控件 uia-42')
     expect(summary).toContain('输入文本')
     expect(summary).toContain('ctrl+s')
+  })
+
+  it('does not count passive waits as extra risky actions', () => {
+    expect(
+      countEffectiveComputerActions([
+        { type: 'key', key: 'Return' },
+        { type: 'wait', ms: 1500 }
+      ])
+    ).toBe(1)
+    expect(
+      countEffectiveComputerActions([
+        { type: 'click', elementId: 'send-1' },
+        { type: 'wait', ms: 300 },
+        { type: 'wait', ms: 300 }
+      ])
+    ).toBe(1)
+    expect(
+      countEffectiveComputerActions([
+        { type: 'click', elementId: 'search-1' },
+        { type: 'type', text: '冰消珊瑚' }
+      ])
+    ).toBe(2)
   })
 
   it('classifies sensitive actions on the server instead of trusting intent', () => {

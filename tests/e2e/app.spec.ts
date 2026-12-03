@@ -292,6 +292,57 @@ async function startLongRunMockModel(steps = 25): Promise<{
   }
 }
 
+async function startConcurrentMockModel(): Promise<{
+  server: Server
+  baseUrl: string
+}> {
+  const server = createServer((request, response) => {
+    if (request.method !== 'POST') {
+      response.writeHead(404).end()
+      return
+    }
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => chunks.push(chunk))
+    request.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        messages?: Array<{
+          role?: string
+          content?: string | Array<{ type?: string; text?: string }>
+        }>
+      }
+      const userText = [...(body.messages ?? [])]
+        .reverse()
+        .find((message) => message.role === 'user')?.content
+      const text =
+        typeof userText === 'string'
+          ? userText
+          : (userText ?? []).map((part) => part.text ?? '').join('\n')
+      const label = text.includes('任务 A') ? 'A' : 'B'
+      response.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive'
+      })
+      response.write(completionChunk({ role: 'assistant', content: '' }))
+      setTimeout(() => {
+        response.write(completionChunk({ content: `并发任务 ${label} 已完成。` }))
+        response.write(completionChunk({}, 'stop'))
+        response.end('data: [DONE]\n\n')
+      }, 5_000)
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('Mock server failed to bind')
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${address.port}/v1`
+  }
+}
+
 test('completes onboarding, streams a reply and approves a memory tool', async () => {
   const mock = await startMockModel()
   const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-e2e-'))
@@ -528,6 +579,67 @@ test('continues a task beyond the previous step limits', async () => {
     }
   } finally {
     if (!closed) await electronApp.close()
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()))
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('runs different sessions concurrently', async () => {
+  const mock = await startConcurrentMockModel()
+  const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-concurrent-e2e-'))
+  const electronApp = await electron.launch({
+    args: ['.'],
+    env: {
+      ...process.env,
+      HUIAGENT_DATA_DIR: dataDir,
+      ELECTRON_DISABLE_SECURITY_WARNINGS: 'true'
+    }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await expect(page.getByText('你好，我是 HuiAgent')).toBeVisible()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '添加配置' }).click()
+    await page.getByLabel('配置名称').fill('Concurrent Mock')
+    await page.getByLabel('模型名称').fill('mock-model')
+    await page.getByLabel('Base URL').fill(mock.baseUrl)
+    await page.getByLabel('API Key').fill('sk-test')
+    await page.getByRole('button', { name: '保存配置' }).click()
+    await expect(page.getByText('模型配置已保存')).toBeVisible()
+    await page.getByTitle('关闭').click()
+
+    await page.getByPlaceholder('给 HuiAgent 发消息…').fill('并发任务 A')
+    await page.getByTitle('发送').click()
+    await expect(
+      page.locator('.session-item.active .session-run-state')
+    ).toContainText('执行中')
+
+    const newSession = page.getByRole('button', {
+      name: '新建 HuiAgent 会话'
+    })
+    await expect(newSession).toBeEnabled()
+    await newSession.click()
+    await page.getByPlaceholder('给 HuiAgent 发消息…').fill('并发任务 B')
+    await page.getByTitle('发送').click()
+    await expect(
+      page.locator('.session-list .session-run-state').filter({ hasText: '执行中' })
+    )
+      .toHaveCount(2)
+    await expect(page.getByText('并发任务 B 已完成。')).toBeVisible({
+      timeout: 15_000
+    })
+
+    await page.locator('.session-item').filter({ hasText: '并发任务 A' }).click()
+    await expect(page.getByText('并发任务 A 已完成。')).toBeVisible({
+      timeout: 15_000
+    })
+    await expect(
+      page.locator('.session-list .session-run-state').filter({ hasText: '已完成' })
+    )
+      .toHaveCount(2)
+  } finally {
+    await electronApp.close()
     await new Promise<void>((resolve) => mock.server.close(() => resolve()))
     await rm(dataDir, { recursive: true, force: true })
   }

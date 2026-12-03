@@ -192,13 +192,16 @@ function finalizeActions(actions: z.infer<typeof actionGroupSchema>): ComputerAc
 }
 
 function assertTypedInputHasTarget(actions: ComputerAction[]): void {
-  const normalized = actions
-  normalized.forEach((action, index) => {
+  actions.forEach((action, index) => {
     if (action.type !== 'type' || action.elementId) return
-    const previous = normalized[index - 1]
+    let targetIndex = index - 1
+    while (targetIndex >= 0 && actions[targetIndex]?.type === 'wait') {
+      targetIndex -= 1
+    }
+    const previous = actions[targetIndex]
     if (previous?.type !== 'click' && previous?.type !== 'focus') {
       throw new Error(
-        '输入文字前必须在同一批动作中先点击或聚焦目标输入框，避免文字进入错误位置'
+        '输入文字前必须在同一批动作中先点击或聚焦目标输入框（中间可以等待），避免文字进入错误位置'
       )
     }
   })
@@ -256,6 +259,10 @@ export function parseComputerActInput(input: unknown): ComputerActInput {
     expect: parsed.data.expect as ComputerExpectation[] | undefined,
     intent: parsed.data.intent
   }
+}
+
+export function countEffectiveComputerActions(actions: ComputerAction[]): number {
+  return actions.filter((action) => action.type !== 'wait').length
 }
 
 export function requiresComputerApproval(input: unknown): boolean {

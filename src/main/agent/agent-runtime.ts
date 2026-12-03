@@ -30,7 +30,10 @@ import {
   SUMMARY_TRIGGER_MESSAGES
 } from '@shared/defaults'
 import type { ComputerManager } from '../computer/computer-manager'
-import { parseComputerActInput } from '../computer/computer-actions'
+import {
+  countEffectiveComputerActions,
+  parseComputerActInput
+} from '../computer/computer-actions'
 import type { AttachmentService } from '../attachments/attachment-service'
 import type { BrowserManager } from '../browser/browser-manager'
 import type { HuiDatabase } from '../db/database'
@@ -229,6 +232,7 @@ export class AgentRuntime {
         throw new Error('当前会话正在生成回复，请先停止')
       }
     }
+    this.cancelStalePendingApprovals(session.id)
 
     const attachments = await this.attachments.finalize(
       input.attachmentIds ?? [],
@@ -300,6 +304,7 @@ export class AgentRuntime {
     if (this.isSessionActive(session.id)) {
       throw new Error('当前会话正在运行，请先停止')
     }
+    this.cancelStalePendingApprovals(session.id)
     const execution = this.resolveExecution(session)
     const runId = randomUUID()
     const run: ActiveRun = {
@@ -409,6 +414,25 @@ export class AgentRuntime {
       }
     }
     return false
+  }
+
+  private cancelStalePendingApprovals(sessionId: string): void {
+    for (const message of this.db.getMessages(sessionId)) {
+      let changed = false
+      for (const part of message.parts) {
+        if (
+          part.type === 'tool' &&
+          part.status === 'pending' &&
+          part.awaitingApproval
+        ) {
+          part.status = 'cancelled'
+          part.awaitingApproval = false
+          part.error = '审批请求已失效：该任务已结束或 HuiAgent 已重启'
+          changed = true
+        }
+      }
+      if (changed) this.db.updateMessage(message)
+    }
   }
 
   revokeComputerGrant(runId: string): void {
@@ -728,7 +752,7 @@ export class AgentRuntime {
 
         if (risk && risk.risk !== 'safe') {
           const parsed = parseComputerActInput(toolPart.input)
-          if (parsed.actions.length > 1) {
+          if (countEffectiveComputerActions(parsed.actions) > 1) {
             throw new Error(
               `风险等级为 ${risk.risk} 的电脑动作必须单步执行。请只提交一个动作，确认后再继续。`
             )
@@ -906,7 +930,7 @@ export class AgentRuntime {
     }
     if (risk && risk.risk !== 'safe') {
       const parsed = parseComputerActInput(toolPart.input)
-      if (parsed.actions.length > 1) {
+      if (countEffectiveComputerActions(parsed.actions) > 1) {
         throw new Error(
           `风险等级为 ${risk.risk} 的电脑动作必须单步执行。请只提交一个动作，确认后再继续。`
         )

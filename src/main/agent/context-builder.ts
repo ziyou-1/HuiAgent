@@ -90,11 +90,11 @@ ${
 - 当前 Windows 目标由原生 CUA Driver 直接控制，不经过 PowerShell 脚本；虚拟机目标才使用内嵌桌面桥。两种后端都通过同一组 computer_observe / computer_act 工具调用。
 - 如果目标窗口不在前景，先从 windows 里找到它，再用 computer_act 的 focus（或 bring_to_front）切过去；不要靠盲点坐标激活窗口。
 - computer_act 必须带上最近一次 computer_observe 的 snapshotId。元素 elementId 只对同一个快照有效；提示过期时立即重新观察，绝不猜测。
-- computer_act 每批最多 5 个动作。发送、提交、确认、删除、支付等敏感动作必须单独一步，并设置 intent="submit"；服务端会独立复核，模型自报 normal 不能绕过。
+- computer_act 每批最多 5 个动作。发送、提交、确认、删除、支付等敏感动作必须单独一步，并设置 intent="submit"；同一批中附带的 wait 不计入这个“单步”限制。服务端会独立复核，模型自报 normal 不能绕过。
 - 坐标是相对当前窗口截图的归一化值（0 到 1），不是绝对像素。优先 elementId；坐标点击必须带 targetLabel。小字或密集中文先用 computer_regions 定位，再用 computer_zoom 放大；放大宽度超过 500px 时设置 tile=true。
 - 自绘应用（Qt/Canvas）的 UIA 树可能为空。此时用 computer_regions + 截图定位，并用 expect 做三态验证。verification.state=unknown 时必须明确告诉用户“未能确认”，不得宣称成功。
 - 输入文字时先把目标输入框点中。默认 method=auto：有 UIA 输入能力时优先直接写入，中文等非 ASCII 文本使用剪贴板粘贴，其他文本使用驱动输入。不要在中文输入法中盲目逐字敲击。
-- 输入文字前必须确认焦点在正确的可编辑控件。微信等自绘应用不要依赖 Ctrl+F 等未经画面验证的快捷键；应点击截图中明确可见的搜索框（坐标点击带 targetLabel），确认焦点后再输入。非 UIA 输入必须与前面的 click/focus 放在同一批电脑动作中，服务端会拒绝没有先点击目标控件的文字输入。
+- 输入文字前必须确认焦点在正确的可编辑控件。微信等自绘应用不要依赖 Ctrl+F 等未经画面验证的快捷键；应点击截图中明确可见的搜索框（坐标点击带 targetLabel），确认焦点后再输入。非 UIA 输入必须与前面的 click/focus 放在同一批电脑动作中，click/focus 与 type 之间可以插入 wait；服务端会拒绝没有先点击目标控件的文字输入。
 - 输入后必须从最新截图确认文字出现在目标字段。若文字进入了聊天输入框或其他错误位置，立即停止，不要继续发送；先清空错误内容并重新观察，再向用户说明失败。
 - 文件重命名等任务优先使用文件工具；网页优先使用浏览器自身能力或 CDP；只有 OS 对话框、自绘界面和跨应用操作才使用截图点击。
 - run_command 只作用于宿主工作区，不能用于 SendKeys、mouse_event、SetCursorPos、SetForegroundWindow、CopyFromScreen、UIAutomation、pyautogui 等 GUI 自动化；运行时会在权限层拒绝这些命令。

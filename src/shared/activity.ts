@@ -172,8 +172,15 @@ export function collectPendingApprovals(
 ): PendingApproval[] {
   const pending: PendingApproval[] = []
 
+  const latestTurnMessages = (items: ChatMessage[]): ChatMessage[] => {
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      if (items[index]?.role === 'user') return items.slice(index)
+    }
+    return items
+  }
+
   if (activeRunId) {
-    for (const message of messages) {
+    for (const message of latestTurnMessages(messages)) {
       for (const part of message.parts) {
         if (
           part.type === 'tool' &&
@@ -188,7 +195,7 @@ export function collectPendingApprovals(
 
   for (const state of Object.values(delegations)) {
     if (!state.runId) continue
-    for (const message of state.messages) {
+    for (const message of latestTurnMessages(state.messages)) {
       for (const part of message.parts) {
         if (
           part.type === 'tool' &&

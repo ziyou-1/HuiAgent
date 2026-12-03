@@ -32,7 +32,7 @@ export function Sidebar({
   selectedAgentId,
   defaultWorkspacePath,
   currentId,
-  busy,
+  runningSessionIds,
   canCreate,
   canCreateFolder,
   computerActive,
@@ -50,7 +50,7 @@ export function Sidebar({
   selectedAgentId: string | null
   defaultWorkspacePath: string | null
   currentId: string | null
-  busy: boolean
+  runningSessionIds: ReadonlySet<string>
   canCreate: boolean
   canCreateFolder: boolean
   computerActive: boolean
@@ -148,7 +148,6 @@ export function Sidebar({
         <button
           type="button"
           className={`agent-item ${selectedAgentId === null ? 'active' : ''}`}
-          disabled={busy}
           onClick={() => void onSelectAgent(null)}
         >
           <span className="agent-avatar root">
@@ -166,7 +165,7 @@ export function Sidebar({
             className={`agent-item ${
               selectedAgentId === agent.id ? 'active' : ''
             } ${agent.enabled ? '' : 'disabled'}`}
-            disabled={busy || !agent.enabled}
+            disabled={!agent.enabled}
             onClick={() => void onSelectAgent(agent.id)}
           >
             <span className="agent-avatar">
@@ -185,7 +184,7 @@ export function Sidebar({
       <button
         type="button"
         className="new-chat"
-        disabled={busy || !canCreate}
+        disabled={!canCreate}
         onClick={onNew}
       >
         <Plus size={16} />
@@ -209,7 +208,7 @@ export function Sidebar({
             type="button"
             className="icon-button session-folder-add"
             title="在新的文件夹中新建会话"
-            disabled={busy || !canCreate}
+            disabled={!canCreate}
             onClick={onNewFolder}
           >
             <FolderPlus size={14} />
@@ -257,7 +256,7 @@ export function Sidebar({
                   type="button"
                   className="icon-button folder-add"
                   title={`在“${folder.label}”中新建会话`}
-                  disabled={busy || !canCreate}
+                  disabled={!canCreate}
                   onClick={() => onNewInFolder(folder.path)}
                 >
                   <Plus size={14} />
@@ -275,7 +274,6 @@ export function Sidebar({
                       <button
                         type="button"
                         className="session-main"
-                        disabled={busy && currentId !== session.id}
                         onClick={() => onSelect(session.id)}
                       >
                         <MessageSquare size={14} />
@@ -291,7 +289,7 @@ export function Sidebar({
                         type="button"
                         className="icon-button session-delete"
                         title="删除会话"
-                        disabled={busy}
+                        disabled={runningSessionIds.has(session.id)}
                         onClick={() => {
                           if (window.confirm(`确定删除“${session.title}”吗？`)) {
                             onDelete(session.id)

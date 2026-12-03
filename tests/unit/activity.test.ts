@@ -174,6 +174,13 @@ describe('conversation activity grouping', () => {
     })
     const autoPending = tool('auto-pending', { status: 'pending' })
     const rootMessages = [
+      message('user-0', 'user', []),
+      message('assistant-0', 'assistant', [
+        tool('old-root-pending', {
+          status: 'pending',
+          awaitingApproval: true
+        })
+      ]),
       message('user-1', 'user', []),
       message('assistant-1', 'assistant', [autoPending, rootPending])
     ]
