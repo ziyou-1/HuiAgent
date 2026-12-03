@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -19,10 +19,11 @@ afterEach(async () => {
 describe('resolveInsideWorkspace', () => {
   it('resolves normal relative files', async () => {
     const root = await makeRoot()
+    const canonicalRoot = await realpath(root)
     await mkdir(join(root, 'src'))
     await writeFile(join(root, 'src', 'index.ts'), 'export {}', 'utf8')
     const resolved = await resolveInsideWorkspace(root, 'src/index.ts')
-    expect(resolved).toBe(join(root, 'src', 'index.ts'))
+    expect(resolved).toBe(join(canonicalRoot, 'src', 'index.ts'))
   })
 
   it('blocks parent traversal', async () => {
@@ -43,7 +44,8 @@ describe('resolveInsideWorkspace', () => {
 
   it('allows new files under the workspace', async () => {
     const root = await makeRoot()
+    const canonicalRoot = await realpath(root)
     const resolved = await resolveInsideWorkspace(root, 'nested/new.txt', true)
-    expect(resolved).toBe(join(root, 'nested', 'new.txt'))
+    expect(resolved).toBe(join(canonicalRoot, 'nested', 'new.txt'))
   })
 })
