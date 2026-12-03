@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>HuiAgent 自绘测试应用</title>
+    <style>
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        background: #111821;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        cursor: default;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="app"></canvas>
+    <script>
+      const canvas = document.getElementById('app')
+      const ctx = canvas.getContext('2d')
+      const fs = require('node:fs')
+      const path = require('node:path')
+      const outputPath =
+        process.env.HUIAGENT_SELFDRAW_OUT ||
+        path.join(
+          process.env.HUIAGENT_TEMP || 'D:\\HuiAgent\\Temp',
+          'selfdraw-messages.json'
+        )
+      const state = {
+        contact: '本地测试联系人',
+        input: '',
+        messages: [],
+        modal: false,
+        size: 16
+      }
+
+      function resize() {
+        const ratio = window.devicePixelRatio || 1
+        canvas.width = Math.floor(window.innerWidth * ratio)
+        canvas.height = Math.floor(window.innerHeight * ratio)
+        ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
+        draw()
+      }
+
+      function roundRect(x, y, width, height, radius, fill, stroke) {
+        ctx.beginPath()
+        ctx.roundRect(x, y, width, height, radius)
+        if (fill) {
+          ctx.fillStyle = fill
+          ctx.fill()
+        }
+        if (stroke) {
+          ctx.strokeStyle = stroke
+          ctx.stroke()
+        }
+      }
+
+      function draw() {
+        const width = window.innerWidth
+        const height = window.innerHeight
+        ctx.clearRect(0, 0, width, height)
+        ctx.fillStyle = '#111821'
+        ctx.fillRect(0, 0, width, height)
+
+        ctx.fillStyle = '#182230'
+        ctx.fillRect(0, 0, 280, height)
+        ctx.fillStyle = '#9fb3c8'
+        ctx.font = '600 13px "Microsoft YaHei", sans-serif'
+        ctx.fillText('本地联系人（无账号）', 24, 42)
+
+        roundRect(18, 68, 244, 62, 12, '#23344a')
+        ctx.fillStyle = '#dbe9f7'
+        ctx.font = '600 15px "Microsoft YaHei", sans-serif'
+        ctx.fillText(state.contact, 36, 96)
+        ctx.fillStyle = '#8fa6bd'
+        ctx.font = '12px "Microsoft YaHei", sans-serif'
+        ctx.fillText('点这里选择联系人', 36, 116)
+
+        ctx.fillStyle = '#0d141d'
+        roundRect(280, 0, width - 280, height, 0, '#0d141d')
+        ctx.fillStyle = '#d8e6f4'
+        ctx.font = '600 18px "Microsoft YaHei", sans-serif'
+        ctx.fillText(state.contact, 312, 42)
+
+        let y = 90
+        for (const message of state.messages) {
+          const textWidth = Math.min(420, ctx.measureText(message).width + 34)
+          roundRect(width - 48 - textWidth, y, textWidth, 38, 12, '#2d6f4f')
+          ctx.fillStyle = '#eafbf1'
+          ctx.font = '14px "Microsoft YaHei", sans-serif'
+          ctx.fillText(message, width - 30 - textWidth, y + 24)
+          y += 52
+        }
+
+        roundRect(304, height - 96, width - 336, 52, 12, '#1b2735', '#33465c')
+        ctx.fillStyle = state.input ? '#e7f1fb' : '#6f8296'
+        ctx.font = '14px "Microsoft YaHei", sans-serif'
+        ctx.fillText(state.input || '输入消息（支持剪贴板粘贴）', 320, height - 64)
+
+        roundRect(width - 86, height - 92, 62, 44, 10, '#43b96c')
+        ctx.fillStyle = '#07130c'
+        ctx.font = '700 14px "Microsoft YaHei", sans-serif'
+        ctx.fillText('发送', width - 70, height - 65)
+
+        roundRect(width - 188, height - 92, 86, 44, 10, '#31445a')
+        ctx.fillStyle = '#d9e8f7'
+        ctx.font = '12px "Microsoft YaHei", sans-serif'
+        ctx.fillText('打开对话框', width - 176, height - 65)
+
+        if (state.modal) {
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.58)'
+          ctx.fillRect(0, 0, width, height)
+          roundRect(width / 2 - 170, height / 2 - 90, 340, 180, 16, '#1c2939', '#40536a')
+          ctx.fillStyle = '#eef6ff'
+          ctx.font = '600 17px "Microsoft YaHei", sans-serif'
+          ctx.fillText('本地模态对话框', width / 2 - 66, height / 2 - 34)
+          ctx.fillStyle = '#9db1c5'
+          ctx.font = '13px "Microsoft YaHei", sans-serif'
+          ctx.fillText('用于测试 HuiAgent 识别并关闭弹窗', width / 2 - 122, height / 2 + 2)
+          roundRect(width / 2 - 46, height / 2 + 34, 92, 36, 9, '#43b96c')
+          ctx.fillStyle = '#07130c'
+          ctx.font = '700 13px "Microsoft YaHei", sans-serif'
+          ctx.fillText('关闭', width / 2 - 16, height / 2 + 57)
+        }
+      }
+
+      function send() {
+        const text = state.input.trim()
+        if (!text) return
+        state.messages.push(text)
+        state.input = ''
+        fs.mkdirSync(path.dirname(outputPath), { recursive: true })
+        fs.writeFileSync(
+          outputPath,
+          JSON.stringify({ messages: state.messages }, null, 2),
+          'utf8'
+        )
+        draw()
+      }
+
+      canvas.addEventListener('mousedown', (event) => {
+        const width = window.innerWidth
+        const height = window.innerHeight
+        const x = event.clientX
+        const y = event.clientY
+        if (state.modal) {
+          if (
+            x >= width / 2 - 46 &&
+            x <= width / 2 + 46 &&
+            y >= height / 2 + 34 &&
+            y <= height / 2 + 70
+          ) {
+            state.modal = false
+            draw()
+          }
+          return
+        }
+        if (x >= 18 && x <= 262 && y >= 68 && y <= 130) {
+          state.contact = '本地测试联系人'
+          draw()
+          return
+        }
+        if (x >= width - 86 && x <= width - 24 && y >= height - 92 && y <= height - 48) {
+          send()
+          return
+        }
+        if (
+          x >= width - 188 &&
+          x <= width - 102 &&
+          y >= height - 92 &&
+          y <= height - 48
+        ) {
+          state.modal = true
+          draw()
+        }
+      })
+
+      window.addEventListener('keydown', (event) => {
+        if (state.modal) return
+        if (event.ctrlKey && event.key.toLowerCase() === 'v') return
+        if (event.key === 'Backspace') {
+          state.input = state.input.slice(0, -1)
+          draw()
+          return
+        }
+        if (event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
+          state.input += event.key
+          draw()
+        }
+      })
+
+      window.addEventListener('paste', (event) => {
+        if (state.modal) return
+        const text = event.clipboardData?.getData('text/plain') || ''
+        if (text) {
+          state.input += text
+          draw()
+        }
+      })
+
+      window.addEventListener('resize', resize)
+      resize()
+    </script>
+  </body>
+</html>

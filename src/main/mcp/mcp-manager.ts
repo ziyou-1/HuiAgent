@@ -222,10 +222,12 @@ export class McpManager {
       for (const tool of connection.tools) {
         specs.push({
           name: tool.providerName,
+          accessKey: `mcp:${connection.record.id}:${tool.name}`,
           displayName: `${connection.record.name} / ${tool.name}`,
           description: tool.description || `来自 ${connection.record.name} 的 MCP 工具`,
           source: 'mcp',
           risk: 'network',
+          approval: 'always',
           inputSchema: tool.inputSchema,
           execute: async (input) => {
             const result = await withTimeout(

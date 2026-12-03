@@ -1,0 +1,255 @@
+import { createReadStream, createWriteStream } from 'node:fs'
+import { mkdir, stat } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import type {
+  CutAsset,
+  CutEvaluation,
+  CutHealth,
+  CutJob,
+  CutPlan,
+  CutPlanExecution
+} from './cut-types'
+import type { VideoServiceManager } from './video-service-manager'
+
+export class VideoServiceUnavailableError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'VideoServiceUnavailableError'
+  }
+}
+
+const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
+
+export class CutClient {
+  constructor(private readonly manager: VideoServiceManager) {}
+
+  async health(): Promise<CutHealth> {
+    const health = await this.request<CutHealth>('/api/v1/cut/health')
+    if (health.cutApiVersion !== 1) {
+      throw new VideoServiceUnavailableError(
+        `Autovideo Cut Bridge 版本 ${health.cutApiVersion} 与 HuiAgent 所需的 v1 不兼容，请升级 Autovideo`
+      )
+    }
+    return health
+  }
+
+  async createPlan(input: Record<string, unknown>): Promise<CutPlan> {
+    const body = await this.request<{ plan: CutPlan }>('/api/v1/cut/plans', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input)
+    })
+    return body.plan
+  }
+
+  async getPlan(id: string): Promise<CutPlan> {
+    const body = await this.request<{ plan: CutPlan }>(
+      `/api/v1/cut/plans/${encodeURIComponent(id)}`
+    )
+    return body.plan
+  }
+
+  async executePlan(id: string, approvedBy?: string): Promise<CutPlanExecution> {
+    return this.request<CutPlanExecution>(
+      `/api/v1/cut/plans/${encodeURIComponent(id)}/execute`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(approvedBy ? { approvedBy } : {})
+      },
+      120_000
+    )
+  }
+
+  async getJob(id: string): Promise<CutJob> {
+    const body = await this.request<{ job: CutJob }>(
+      `/api/v1/cut/jobs/${encodeURIComponent(id)}`
+    )
+    return body.job
+  }
+
+  async listJobs(
+    limit = 20,
+    status?: string
+  ): Promise<CutJob[]> {
+    const query = new URLSearchParams({ limit: String(limit) })
+    if (status) query.set('status', status)
+    const body = await this.request<{ items: CutJob[] }>(
+      `/api/v1/cut/jobs?${query.toString()}`
+    )
+    return body.items
+  }
+
+  async evaluate(id: string): Promise<CutEvaluation> {
+    return this.request<CutEvaluation>(
+      `/api/v1/cut/jobs/${encodeURIComponent(id)}/evaluate`,
+      { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } },
+      180_000
+    )
+  }
+
+  async cancel(id: string): Promise<CutJob> {
+    const body = await this.request<{ job: CutJob }>(
+      `/api/v1/cut/jobs/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST' }
+    )
+    return body.job
+  }
+
+  async listAssets(input: {
+    q?: string
+    kind?: 'image' | 'video' | 'audio' | 'subtitle'
+    page?: number
+    pageSize?: number
+  }): Promise<{ items: CutAsset[]; total: number; page: number; pageSize: number }> {
+    const query = new URLSearchParams()
+    query.set('q', input.q ?? '')
+    if (input.kind) query.set('kind', input.kind)
+    query.set('page', String(input.page ?? 1))
+    query.set('pageSize', String(input.pageSize ?? 30))
+    return this.request(`/api/v1/library/assets?${query.toString()}`)
+  }
+
+  async uploadAsset(filePath: string, name: string): Promise<CutAsset> {
+    const info = await stat(filePath)
+    if (!info.isFile()) throw new Error(`不是文件：${filePath}`)
+    if (info.size > MAX_UPLOAD_BYTES) throw new Error(`文件超过 1GB 上传上限：${name}`)
+    if (info.size === 0) throw new Error(`文件为空：${name}`)
+
+    const baseUrl = await this.ensureBaseUrl()
+    const token = this.manager.getBridgeToken()
+    this.manager.touch()
+    const stream = createReadStream(filePath)
+    const init = {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/octet-stream'
+      },
+      body: stream as unknown as never,
+      duplex: 'half',
+      signal: AbortSignal.timeout(30 * 60_000)
+    } as RequestInit
+    let response: Response
+    try {
+      response = await fetch(
+        `${baseUrl}/api/v1/cut/assets?name=${encodeURIComponent(name)}`,
+        init
+      )
+    } catch (error) {
+      stream.destroy()
+      throw new VideoServiceUnavailableError(
+        `无法上传素材到 Autovideo：${error instanceof Error ? error.message : String(error)}`
+      )
+    }
+    const body = await this.parseResponse<{ asset: CutAsset }>(response)
+    return body.asset
+  }
+
+  async downloadPreview(previewId: string, destination: string): Promise<string> {
+    return this.download(
+      `/api/v1/cut/previews/${encodeURIComponent(previewId)}/video`,
+      destination
+    )
+  }
+
+  async downloadArtifact(
+    jobId: string,
+    variant: string,
+    destination: string
+  ): Promise<string> {
+    return this.download(
+      `/api/v1/cut/jobs/${encodeURIComponent(jobId)}/artifact/${encodeURIComponent(variant)}`,
+      destination
+    )
+  }
+
+  private async download(path: string, destination: string): Promise<string> {
+    const baseUrl = await this.ensureBaseUrl()
+    const token = this.manager.getBridgeToken()
+    this.manager.touch()
+    let response: Response
+    try {
+      response = await fetch(`${baseUrl}${path}`, {
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10 * 60_000)
+      })
+    } catch (error) {
+      throw new VideoServiceUnavailableError(
+        `无法连接视频服务：${error instanceof Error ? error.message : String(error)}`
+      )
+    }
+    if (!response.ok || !response.body) {
+      await this.parseResponse(response)
+      throw new VideoServiceUnavailableError('视频文件下载失败')
+    }
+    await mkdir(dirname(destination), { recursive: true })
+    await pipeline(
+      Readable.fromWeb(response.body as import('node:stream/web').ReadableStream),
+      createWriteStream(destination)
+    )
+    return destination
+  }
+
+  private async ensureBaseUrl(): Promise<string> {
+    await this.manager.ensureStarted()
+    return this.manager.bridgeBaseUrl
+  }
+
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    timeoutMs = 60_000
+  ): Promise<T> {
+    const baseUrl = await this.ensureBaseUrl()
+    const token = this.manager.getBridgeToken()
+    this.manager.touch()
+    let response: Response
+    try {
+      response = await fetch(`${baseUrl}${path}`, {
+        ...init,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(init.headers ?? {})
+        },
+        signal: AbortSignal.timeout(timeoutMs)
+      })
+    } catch (error) {
+      throw new VideoServiceUnavailableError(
+        `视频服务暂时不可达：${error instanceof Error ? error.message : String(error)}`
+      )
+    }
+    return this.parseResponse<T>(response)
+  }
+
+  private async parseResponse<T>(response: Response): Promise<T> {
+    const text = await response.text()
+    let body: unknown
+    try {
+      body = text ? (JSON.parse(text) as unknown) : {}
+    } catch {
+      body = { message: text.slice(0, 500) }
+    }
+    if (response.ok) return body as T
+    const record = body as {
+      error?: { message?: string }
+      message?: string
+    }
+    const message =
+      record.error?.message ??
+      record.message ??
+      `视频服务请求失败（HTTP ${response.status}）`
+    if (
+      response.status === 401 ||
+      response.status === 403 ||
+      response.status === 502 ||
+      response.status === 503 ||
+      response.status === 504
+    ) {
+      throw new VideoServiceUnavailableError(message)
+    }
+    throw new Error(message)
+  }
+}

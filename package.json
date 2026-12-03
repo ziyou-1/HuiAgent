@@ -22,11 +22,17 @@
     "@ai-sdk/openai-compatible": "^3.0.98",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "ai": "^7.0.188",
+    "cheerio": "^1.2.0",
+    "js-yaml": "^4.3.2",
+    "jszip": "^3.10.2",
     "lucide-react": "^0.553.0",
+    "playwright": "^1.65.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
+    "sharp": "^0.35.6",
+    "typescript-language-server": "^6.1.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -44,5 +50,8 @@
     "typescript-eslint": "^8.74.0",
     "vite": "^8.4.1",
     "vitest": "^5.1.2"
+  },
+  "optionalDependencies": {
+    "node-pty": "^1.1.0"
   }
 }

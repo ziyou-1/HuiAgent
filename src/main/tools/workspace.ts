@@ -1,5 +1,6 @@
 import { constants } from 'node:fs'
 import { access, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 function isInside(root: string, target: string): boolean {
@@ -26,24 +27,88 @@ export async function resolveInsideWorkspace(
   userPath: string,
   forWrite = false
 ): Promise<string> {
+  const resolved = await resolveToolPath(workspacePath, userPath, {
+    fullAccess: false,
+    allowExternal: false,
+    forWrite
+  })
+  return resolved.target
+}
+
+export interface ToolPathOptions {
+  fullAccess: boolean
+  allowExternal: boolean
+  forWrite: boolean
+}
+
+export interface ToolPathResult {
+  target: string
+  external: boolean
+}
+
+export async function resolveToolPath(
+  workspacePath: string | null,
+  userPath: string,
+  options: ToolPathOptions
+): Promise<ToolPathResult> {
+  if (options.fullAccess) {
+    const base = workspacePath
+      ? await realpath(workspacePath).catch(() => resolve(workspacePath))
+      : homedir()
+    const target = isAbsolute(userPath) ? resolve(userPath) : resolve(base, userPath)
+    if (!options.forWrite) {
+      const info = await stat(target)
+      if (!info.isFile() && !info.isDirectory()) {
+        throw new Error('目标不是普通文件或目录')
+      }
+    }
+    return {
+      target,
+      external: workspacePath ? !isInside(base, target) : true
+    }
+  }
+
   if (!workspacePath) throw new Error('请先在设置中选择工作区')
   const root = await realpath(workspacePath)
   const target = isAbsolute(userPath) ? resolve(userPath) : resolve(root, userPath)
-  if (!isInside(root, target)) throw new Error('路径超出当前工作区，操作已拒绝')
-
-  const existing = await nearestExisting(forWrite ? dirname(target) : target)
+  const existing = await nearestExisting(
+    options.forWrite ? dirname(target) : target
+  )
   const actualExisting = await realpath(existing)
-  if (!isInside(root, actualExisting)) throw new Error('路径通过符号链接超出工作区，操作已拒绝')
-
   const remainder = relative(existing, target)
   const effectiveTarget = resolve(actualExisting, remainder)
-  if (!isInside(root, effectiveTarget)) throw new Error('路径超出当前工作区，操作已拒绝')
+  const external =
+    !isInside(root, target) ||
+    !isInside(root, actualExisting) ||
+    !isInside(root, effectiveTarget)
+  if (external && !options.allowExternal) {
+    throw new Error('路径超出当前工作区，操作已拒绝')
+  }
 
-  if (!forWrite) {
+  if (!options.forWrite) {
     const info = await stat(effectiveTarget)
     if (!info.isFile() && !info.isDirectory()) throw new Error('目标不是普通文件或目录')
   }
-  return effectiveTarget
+  return { target: effectiveTarget, external }
+}
+
+export async function isExternalToolPath(
+  workspacePath: string | null,
+  userPath: string,
+  _forWrite = false
+): Promise<boolean> {
+  if (!workspacePath) return true
+  try {
+    return (
+      await resolveToolPath(workspacePath, userPath, {
+        fullAccess: false,
+        allowExternal: true,
+        forWrite: true
+      })
+    ).external
+  } catch {
+    return true
+  }
 }
 
 export function relativeWorkspacePath(workspacePath: string, absolutePath: string): string {

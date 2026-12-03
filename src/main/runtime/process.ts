@@ -1,0 +1,92 @@
+import { spawn } from 'node:child_process'
+
+export interface ProcessResult {
+  code: number | null
+  stdout: string
+  stderr: string
+  output: string
+}
+
+export interface ProcessOptions {
+  cwd?: string
+  timeoutMs?: number
+  maxOutputChars?: number
+  env?: NodeJS.ProcessEnv
+  input?: string
+}
+
+export async function runProcess(
+  command: string,
+  args: string[],
+  options: ProcessOptions = {}
+): Promise<ProcessResult> {
+  const timeoutMs = options.timeoutMs ?? 120_000
+  const maxOutputChars = options.maxOutputChars ?? 50 * 1024
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env ?? process.env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+
+    const append = (current: string, chunk: Buffer): string => {
+      const next = current + chunk.toString('utf8')
+      return next.length > maxOutputChars ? next.slice(0, maxOutputChars) : next
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      if (child.pid) {
+        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore'
+        })
+      } else {
+        child.kill()
+      }
+    }, timeoutMs)
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout = append(stdout, chunk)
+    })
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr = append(stderr, chunk)
+    })
+    child.on('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({
+        code,
+        stdout,
+        stderr,
+        output: `${stdout}${stderr}`.trim()
+      })
+    })
+
+    if (options.input !== undefined) child.stdin.end(options.input, 'utf8')
+    else child.stdin.end()
+  })
+}
+
+export async function commandExists(command: string): Promise<boolean> {
+  try {
+    const result = await runProcess('where.exe', [command], {
+      timeoutMs: 5_000,
+      maxOutputChars: 4_000
+    })
+    return result.code === 0
+  } catch {
+    return false
+  }
+}

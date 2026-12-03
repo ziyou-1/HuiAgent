@@ -43,8 +43,11 @@ export function WorkspaceSettings({
     <div className="settings-section">
       <div className="section-heading">
         <div>
-          <h3>工作区</h3>
-          <p>HuiAgent 只能读取、写入或执行你明确选择目录内的内容。</p>
+          <h3>默认文件夹</h3>
+          <p>
+            新会话默认在此文件夹中创建；你也可以在侧栏为其他项目新建文件夹。
+            HuiAgent 只能读取、写入或执行你明确选择目录内的内容。
+          </p>
         </div>
       </div>
 
@@ -53,7 +56,7 @@ export function WorkspaceSettings({
           <FolderOpen size={28} />
         </div>
         <div className="workspace-copy">
-          <strong>{settings.workspacePath ? '当前工作区' : '尚未选择工作区'}</strong>
+          <strong>{settings.workspacePath ? '默认工作区' : '尚未选择工作区'}</strong>
           <code>{settings.workspacePath ?? '本地文件和命令工具将保持禁用'}</code>
         </div>
         <button type="button" className="button primary small" disabled={busy} onClick={() => void choose()}>

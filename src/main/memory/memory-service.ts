@@ -21,18 +21,28 @@ export class MemoryService {
     return this.db.listMemories()
   }
 
-  search(query: string, workspacePath: string | null, limit = 8): MemoryRecord[] {
+  search(
+    query: string,
+    workspacePath: string | null,
+    limit = 8,
+    ownerAgentId?: string | null
+  ): MemoryRecord[] {
     const trimmed = query.trim()
     if (!trimmed) return []
     try {
       if ([...trimmed].length >= 3) {
-        const fts = this.db.searchMemoriesFts(trimmed, workspacePath, limit)
+        const fts = this.db.searchMemoriesFts(
+          trimmed,
+          workspacePath,
+          limit,
+          ownerAgentId
+        )
         if (fts.length > 0) return fts
       }
     } catch {
       // FTS syntax can reject unusual punctuation; LIKE remains a safe fallback.
     }
-    return this.db.searchMemoriesLike(trimmed, workspacePath, limit)
+    return this.db.searchMemoriesLike(trimmed, workspacePath, limit, ownerAgentId)
   }
 
   save(draft: MemoryDraft): MemoryRecord {
@@ -49,8 +59,17 @@ export class MemoryService {
     this.db.deleteMemory(id)
   }
 
-  buildPromptSection(query: string, workspacePath: string | null): string {
-    const records = this.search(query, workspacePath, MAX_PROMPT_MEMORIES)
+  buildPromptSection(
+    query: string,
+    workspacePath: string | null,
+    ownerAgentId: string | null = null
+  ): string {
+    const records = this.search(
+      query,
+      workspacePath,
+      MAX_PROMPT_MEMORIES,
+      ownerAgentId
+    )
     if (records.length === 0) return ''
     let used = 0
     const lines: string[] = []
@@ -63,7 +82,11 @@ export class MemoryService {
     return lines.length > 0 ? `## 相关长期记忆\n${lines.join('\n')}` : ''
   }
 
-  getTools(workspacePath: string | null, sourceSessionId?: string): ToolSpec[] {
+  getTools(
+    workspacePath: string | null,
+    sourceSessionId?: string,
+    ownerAgentId: string | null = null
+  ): ToolSpec[] {
     return [
       {
         name: 'memory_save',
@@ -72,6 +95,7 @@ export class MemoryService {
           '保存用户明确表达的偏好、事实或长期有效的信息。不要保存密钥、密码等敏感凭证。',
         source: 'memory',
         risk: 'write',
+        approval: 'always',
         inputSchema: {
           type: 'object',
           properties: {
@@ -96,7 +120,8 @@ export class MemoryService {
             content: requireText(args.content, '记忆内容'),
             scope,
             workspacePath,
-            sourceSessionId: sourceSessionId ?? null
+            sourceSessionId: sourceSessionId ?? null,
+            ownerAgentId
           })
           return JSON.stringify({ saved: true, id: saved.id, key: saved.key })
         }
@@ -107,6 +132,7 @@ export class MemoryService {
         description: '按主题或关键词搜索已经保存的长期记忆。',
         source: 'memory',
         risk: 'read',
+        approval: 'never',
         inputSchema: {
           type: 'object',
           properties: {
@@ -120,7 +146,8 @@ export class MemoryService {
           const records = this.search(
             requireText(args.query, '搜索关键词'),
             workspacePath,
-            Math.min(20, Math.max(1, Number(args.limit ?? 8)))
+            Math.min(20, Math.max(1, Number(args.limit ?? 8))),
+            ownerAgentId
           )
           return JSON.stringify(
             records.map((record) => ({
@@ -140,6 +167,7 @@ export class MemoryService {
         description: '删除一条不再准确的长期记忆，需要提供记忆 ID。',
         source: 'memory',
         risk: 'write',
+        approval: 'always',
         inputSchema: {
           type: 'object',
           properties: {
@@ -152,6 +180,9 @@ export class MemoryService {
           const id = requireText(args.id, '记忆 ID')
           const existing = this.db.getMemory(id)
           if (!existing) throw new Error('记忆不存在')
+          if (existing.ownerAgentId !== ownerAgentId) {
+            throw new Error('不能删除其他 Agent 的记忆')
+          }
           this.remove(id)
           return JSON.stringify({ deleted: true, id, key: existing.key })
         }

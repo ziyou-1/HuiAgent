@@ -8,6 +8,26 @@ files:
   - package.json
 asarUnpack:
   - node_modules/@modelcontextprotocol/**
+  - node_modules/@img/**
+  - node_modules/node-pty/**
+  - node_modules/sharp/**
+extraResources:
+  - from: build/icon.png
+    to: icon.png
+  - from: resources/computer
+    to: computer
+    filter:
+      - "**/*"
+  - from: resources/cua-driver.exe
+    to: cua-driver.exe
+  - from: resources/licenses
+    to: licenses
+    filter:
+      - "**/*"
+  - from: resources/office
+    to: office
+    filter:
+      - "**/*"
 win:
   icon: build/icon.png
   target:
@@ -16,8 +36,10 @@ win:
         - x64
   artifactName: HuiAgent-${version}-${arch}.${ext}
 nsis:
+  include: build/installer.nsh
   oneClick: false
   allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: HuiAgent

@@ -1,9 +1,14 @@
 import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
+import type { PermissionMode } from '@shared/contracts'
 import type { ToolSpec } from './types'
-import { resolveInsideWorkspace } from './workspace'
+import {
+  isExternalToolPath,
+  resolveToolPath
+} from './workspace'
 import {
   COMMAND_TIMEOUT_MS,
   MAX_COMMAND_OUTPUT,
@@ -130,16 +135,50 @@ async function runCommand(workspacePath: string, command: string): Promise<strin
   })
 }
 
-export function getLocalTools(workspacePath: string | null): ToolSpec[] {
-  if (!workspacePath) return []
+export function getLocalTools(
+  workspacePath: string | null,
+  permissionMode: PermissionMode = 'ask'
+): ToolSpec[] {
+  const fullAccess = permissionMode === 'full'
+  if (!workspacePath && !fullAccess) return []
+
+  const resolvePath = async (
+    input: Record<string, unknown>,
+    key: string,
+    forWrite: boolean,
+    context?: { approved?: boolean; permissionMode?: PermissionMode }
+  ) =>
+    resolveToolPath(workspacePath, textInput(input, key, '.'), {
+      fullAccess,
+      allowExternal:
+        fullAccess ||
+        context?.permissionMode === 'full' ||
+        context?.approved === true,
+      forWrite
+    })
+
+  const requiresExternalApproval = async (
+    input: unknown,
+    key: string,
+    forWrite: boolean
+  ): Promise<boolean> =>
+    isExternalToolPath(
+      workspacePath,
+      textInput(inputObject(input), key, '.'),
+      forWrite
+    )
 
   return [
     {
       name: 'list_directory',
       displayName: '浏览工作区目录',
-      description: '列出当前工作区中的文件和目录。路径必须位于工作区内。',
+      description:
+        '列出当前工作区中的文件和目录。工作区外路径仅在获得本次批准或完全访问模式下可用。',
       source: 'local',
       risk: 'read',
+      approval: 'dynamic',
+      requiresApproval: (input) =>
+        requiresExternalApproval(input, 'path', false),
       inputSchema: {
         type: 'object',
         properties: {
@@ -147,24 +186,30 @@ export function getLocalTools(workspacePath: string | null): ToolSpec[] {
           depth: { type: 'integer', minimum: 1, maximum: 3, description: '递归深度，默认 1' }
         }
       },
-      async execute(input) {
+      async execute(input, context) {
         const args = inputObject(input)
         const requested = textInput(args, 'path', '.') || '.'
         const depth = Math.min(3, Math.max(1, Number(args.depth ?? 1)))
-        const target = await resolveInsideWorkspace(workspacePath, requested)
+        const resolved = await resolvePath(args, 'path', false, context)
+        const target = resolved.target
         const info = await stat(target)
         if (!info.isDirectory()) throw new Error('目标不是目录')
-        const lines: string[] = [`工作区: ${workspacePath}`, `目录: ${requested}`]
-        await listTree(workspacePath, target, 1, depth, lines, { remaining: 300 })
+        const base = workspacePath ?? homedir()
+        const lines: string[] = [`工作区: ${base}`, `目录: ${requested}`]
+        await listTree(base, target, 1, depth, lines, { remaining: 300 })
         return lines.join('\n')
       }
     },
     {
       name: 'read_file',
       displayName: '读取文件',
-      description: '读取工作区内的 UTF-8 文本文件，可指定起止行。',
+      description:
+        '读取 UTF-8 文本文件，可指定起止行。工作区外文件仅在获得本次批准或完全访问模式下可用。',
       source: 'local',
       risk: 'read',
+      approval: 'dynamic',
+      requiresApproval: (input) =>
+        requiresExternalApproval(input, 'path', false),
       inputSchema: {
         type: 'object',
         properties: {
@@ -174,11 +219,11 @@ export function getLocalTools(workspacePath: string | null): ToolSpec[] {
         },
         required: ['path']
       },
-      async execute(input) {
+      async execute(input, context) {
         const args = inputObject(input)
         const requested = textInput(args, 'path')
         if (!requested) throw new Error('缺少文件路径')
-        const target = await resolveInsideWorkspace(workspacePath, requested)
+        const target = (await resolvePath(args, 'path', false, context)).target
         const info = await stat(target)
         if (!info.isFile()) throw new Error('目标不是文件')
         if (info.size > MAX_FILE_BYTES) throw new Error('文件超过 1 MB，暂不支持读取')
@@ -195,9 +240,13 @@ export function getLocalTools(workspacePath: string | null): ToolSpec[] {
     {
       name: 'write_file',
       displayName: '写入文件',
-      description: '在工作区内创建或覆盖 UTF-8 文本文件，并自动创建父目录。',
+      description:
+        '创建或覆盖 UTF-8 文本文件并自动创建父目录。工作区外写入仅在获得本次批准或完全访问模式下可用。',
       source: 'local',
       risk: 'write',
+      approval: 'dynamic',
+      requiresApproval: (input) =>
+        requiresExternalApproval(input, 'path', true),
       inputSchema: {
         type: 'object',
         properties: {
@@ -206,7 +255,7 @@ export function getLocalTools(workspacePath: string | null): ToolSpec[] {
         },
         required: ['path', 'content']
       },
-      async execute(input) {
+      async execute(input, context) {
         const args = inputObject(input)
         const requested = textInput(args, 'path')
         const content = textInput(args, 'content')
@@ -214,7 +263,7 @@ export function getLocalTools(workspacePath: string | null): ToolSpec[] {
         if (Buffer.byteLength(content, 'utf8') > MAX_FILE_BYTES) {
           throw new Error('写入内容超过 1 MB')
         }
-        const target = await resolveInsideWorkspace(workspacePath, requested, true)
+        const target = (await resolvePath(args, 'path', true, context)).target
         await mkdir(dirname(target), { recursive: true })
         await writeFile(target, content, 'utf8')
         return `已写入 ${requested}（${Buffer.byteLength(content, 'utf8')} 字节）`
@@ -224,9 +273,10 @@ export function getLocalTools(workspacePath: string | null): ToolSpec[] {
       name: 'run_command',
       displayName: '执行 PowerShell 命令',
       description:
-        '在当前工作区运行 PowerShell 命令。命令会完整展示给用户审批，默认超时 120 秒。',
+        '在当前工作区运行 PowerShell 命令。命令会完整展示给用户审批，默认超时 120 秒；完全访问模式下以用户主目录为默认目录。',
       source: 'local',
       risk: 'execute',
+      approval: 'always',
       inputSchema: {
         type: 'object',
         properties: {
@@ -234,11 +284,18 @@ export function getLocalTools(workspacePath: string | null): ToolSpec[] {
         },
         required: ['command']
       },
-      async execute(input) {
+      describeInput(input) {
+        const args = input as Record<string, unknown>
+        return `执行命令：${textInput(args, 'command').slice(0, 240)}`
+      },
+      async execute(input, context) {
         const args = inputObject(input)
         const command = textInput(args, 'command')
         if (!command.trim()) throw new Error('缺少命令')
-        const target = await resolveInsideWorkspace(workspacePath, '.')
+        const target =
+          workspacePath ??
+          (fullAccess || context?.permissionMode === 'full' ? homedir() : null)
+        if (!target) throw new Error('请先在设置中选择工作区')
         try {
           await access(target, constants.R_OK)
         } catch {

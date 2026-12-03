@@ -2,6 +2,7 @@ import { Check, Copy } from 'lucide-react'
 import { useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { ExternalLink } from './ExternalLink'
 
 function CodeBlock({ code, language }: { code: string; language?: string }): React.JSX.Element {
   const [copied, setCopied] = useState(false)
@@ -45,9 +46,9 @@ export function Markdown({ children }: { children: string }): React.JSX.Element 
         },
         a({ href, children: linkChildren }) {
           return (
-            <a href={href} target="_blank" rel="noreferrer">
+            <ExternalLink href={href}>
               {linkChildren}
-            </a>
+            </ExternalLink>
           )
         }
       }}

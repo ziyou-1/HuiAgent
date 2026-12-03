@@ -1,0 +1,87 @@
+import { extname } from 'node:path'
+import type { AttachmentKind } from '@shared/contracts'
+
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp'])
+const DOCUMENT_EXTENSIONS = new Set(['.pdf', '.docx', '.xlsx', '.pptx'])
+const TEXT_EXTENSIONS = new Set([
+  '.txt',
+  '.md',
+  '.markdown',
+  '.json',
+  '.jsonc',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.ini',
+  '.csv',
+  '.tsv',
+  '.log',
+  '.xml',
+  '.html',
+  '.htm',
+  '.css',
+  '.scss',
+  '.less',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.tsx',
+  '.py',
+  '.java',
+  '.c',
+  '.h',
+  '.cpp',
+  '.hpp',
+  '.cs',
+  '.go',
+  '.rs',
+  '.rb',
+  '.php',
+  '.sh',
+  '.ps1',
+  '.sql',
+  '.bat',
+  '.cmd',
+  '.env',
+  '.gitignore',
+  '.dockerignore',
+  '.editorconfig'
+])
+
+export function classifyAttachment(name: string): AttachmentKind | null {
+  const extension = extname(name).toLowerCase()
+  if (IMAGE_EXTENSIONS.has(extension)) return 'image'
+  if (DOCUMENT_EXTENSIONS.has(extension)) return 'document'
+  if (TEXT_EXTENSIONS.has(extension) || !extension) return 'text'
+  return null
+}
+
+export function attachmentMimeType(
+  name: string,
+  kind: AttachmentKind
+): string {
+  const extension = extname(name).toLowerCase()
+  if (kind === 'image') {
+    if (extension === '.jpg' || extension === '.jpeg') return 'image/jpeg'
+    if (extension === '.webp') return 'image/webp'
+    return 'image/png'
+  }
+  if (extension === '.pdf') return 'application/pdf'
+  if (extension === '.docx') {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  }
+  if (extension === '.xlsx') {
+    return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  }
+  if (extension === '.pptx') {
+    return 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+  }
+  if (extension === '.json' || extension === '.jsonc') return 'application/json'
+  if (extension === '.csv') return 'text/csv'
+  if (extension === '.xml' || extension === '.html' || extension === '.htm') {
+    return 'text/html'
+  }
+  return 'text/plain'
+}

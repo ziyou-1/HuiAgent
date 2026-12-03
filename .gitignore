@@ -15,3 +15,5 @@ playwright-report/
 .DS_Store
 Thumbs.db
 *.tsbuildinfo
+__pycache__/
+*.pyc

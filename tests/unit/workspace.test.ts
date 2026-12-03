@@ -2,7 +2,11 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { resolveInsideWorkspace } from '../../src/main/tools/workspace'
+import {
+  isExternalToolPath,
+  resolveInsideWorkspace,
+  resolveToolPath
+} from '../../src/main/tools/workspace'
 
 const roots: string[] = []
 
@@ -47,5 +51,40 @@ describe('resolveInsideWorkspace', () => {
     const canonicalRoot = await realpath(root)
     const resolved = await resolveInsideWorkspace(root, 'nested/new.txt', true)
     expect(resolved).toBe(join(canonicalRoot, 'nested', 'new.txt'))
+  })
+
+  it('allows external paths only when the caller has approval or full access', async () => {
+    const root = await makeRoot()
+    const outside = join(tmpdir(), `huiagent-outside-${Date.now()}.txt`)
+    await writeFile(outside, 'external', 'utf8')
+    try {
+      await expect(
+        resolveToolPath(root, outside, {
+          fullAccess: false,
+          allowExternal: false,
+          forWrite: false
+        })
+      ).rejects.toThrow('超出当前工作区')
+
+      const approved = await resolveToolPath(root, outside, {
+        fullAccess: false,
+        allowExternal: true,
+        forWrite: false
+      })
+      expect(approved.external).toBe(true)
+      expect(approved.target).toBe(await realpath(outside))
+
+      const full = await resolveToolPath(root, outside, {
+        fullAccess: true,
+        allowExternal: false,
+        forWrite: false
+      })
+      expect(full.external).toBe(true)
+
+      expect(await isExternalToolPath(root, outside)).toBe(true)
+      expect(await isExternalToolPath(root, 'inside.txt')).toBe(false)
+    } finally {
+      await rm(outside, { force: true })
+    }
   })
 })

@@ -1,9 +1,22 @@
 import { APICallError, generateText, type LanguageModel } from 'ai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
-import type { ProviderDraft, ProviderProfile } from '@shared/contracts'
-import { DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL } from '@shared/defaults'
+import type {
+  MagpieDiscovery,
+  ProviderDraft,
+  ProviderProfile
+} from '@shared/contracts'
+import {
+  APP_VERSION,
+  DEFAULT_DEEPSEEK_BASE_URL,
+  DEFAULT_DEEPSEEK_MODEL
+} from '@shared/defaults'
 import type { HuiDatabase, ProviderRecord } from '../db/database'
 import type { SecretStore } from '../security/secret-store'
+import {
+  fetchMagpieModels,
+  pickRecommendedMagpieModel,
+  readMagpieConnection
+} from './magpie'
 
 const TEST_TIMEOUT_MS = 25_000
 
@@ -56,17 +69,96 @@ export class ProviderService {
     const suppliedKey = draft.apiKey?.trim()
     if (!suppliedKey && !existing) throw new Error('请填写 API Key')
     const encrypted = suppliedKey ? this.secrets.encrypt(suppliedKey) : existing!.apiKeyEncrypted
-    const result = this.db.saveProvider({ ...draft, baseUrl }, encrypted)
+    const result = this.db.saveProvider(
+      {
+        ...draft,
+        baseUrl,
+        models: draft.models ?? existing?.models ?? []
+      },
+      encrypted
+    )
     const { apiKeyEncrypted: _apiKeyEncrypted, ...profile } = result
     return profile
   }
 
   remove(id: string): void {
+    if (this.db.countAgentProfilesForProvider(id) > 0) {
+      throw new Error('仍有子 Agent 使用此模型配置，请先修改或删除相关子 Agent')
+    }
     this.db.deleteProvider(id)
   }
 
   setDefault(id: string): void {
     this.db.setDefaultProvider(id)
+  }
+
+  async discoverMagpie(): Promise<MagpieDiscovery> {
+    try {
+      const connection = await readMagpieConnection()
+      const models = await fetchMagpieModels(connection)
+      return {
+        available: true,
+        baseUrl: connection.baseUrl,
+        models,
+        recommendedModel: pickRecommendedMagpieModel(models),
+        message: `已发现 ${models.length} 个 Magpie 模型`
+      }
+    } catch (error) {
+      return {
+        available: false,
+        baseUrl: null,
+        models: [],
+        recommendedModel: null,
+        message: describeProviderError(error)
+      }
+    }
+  }
+
+  async importMagpie(modelId: string): Promise<ProviderProfile> {
+    const selectedId = modelId.trim()
+    if (!selectedId) throw new Error('请选择 Magpie 模型')
+    const connection = await readMagpieConnection()
+    const models = await fetchMagpieModels(connection)
+    if (!models.some((model) => model.id === selectedId)) {
+      throw new Error('所选 Magpie 模型已不可用，请重新导入')
+    }
+    const existing = this.db.listProviders().find((provider) => provider.name === 'Magpie')
+    const result = this.db.saveProvider(
+      {
+        id: existing?.id,
+        name: 'Magpie',
+        baseUrl: connection.baseUrl,
+        model: selectedId,
+        isDefault: true,
+        models
+      },
+      this.secrets.encrypt(connection.apiKey)
+    )
+    const { apiKeyEncrypted: _apiKeyEncrypted, ...profile } = result
+    return profile
+  }
+
+  async syncMagpie(): Promise<ProviderProfile | null> {
+    const existing = this.db.listProviders().find((provider) => provider.name === 'Magpie')
+    if (!existing) return null
+    const connection = await readMagpieConnection()
+    const models = await fetchMagpieModels(connection)
+    const model = models.some((item) => item.id === existing.model)
+      ? existing.model
+      : pickRecommendedMagpieModel(models) ?? existing.model
+    const result = this.db.saveProvider(
+      {
+        id: existing.id,
+        name: 'Magpie',
+        baseUrl: connection.baseUrl,
+        model,
+        isDefault: existing.isDefault,
+        models
+      },
+      this.secrets.encrypt(connection.apiKey)
+    )
+    const { apiKeyEncrypted: _apiKeyEncrypted, ...profile } = result
+    return profile
   }
 
   getDefaultRecord(): ProviderRecord {
@@ -75,15 +167,22 @@ export class ProviderService {
     return provider
   }
 
-  getModel(record?: ProviderRecord): LanguageModel {
+  getRecordById(id: string): ProviderRecord {
+    const provider = this.db.getProvider(id)
+    if (!provider) throw new Error('子 Agent 绑定的模型配置已不存在')
+    return provider
+  }
+
+  getModel(record?: ProviderRecord, requestedModel?: string | null): LanguageModel {
     const provider = record ?? this.getDefaultRecord()
     const apiKey = this.secrets.decrypt(provider.apiKeyEncrypted)
-    const client = createOpenAICompatible({
-      name: `huiagent-${provider.id}`,
-      baseURL: provider.baseUrl,
-      apiKey
-    })
-    return client(provider.model)
+    const requested = requestedModel?.trim()
+    const model =
+      requested &&
+      (provider.models.length === 0 || provider.models.some((item) => item.id === requested))
+        ? requested
+        : provider.model
+    return this.createClient(`huiagent-${provider.id}`, provider.baseUrl, apiKey)(model)
   }
 
   async test(draft: ProviderDraft): Promise<{ ok: boolean; message: string }> {
@@ -94,11 +193,7 @@ export class ProviderService {
       const existing = draft.id ? this.db.getProvider(draft.id) : null
       const apiKey = draft.apiKey?.trim() || (existing ? this.secrets.decrypt(existing.apiKeyEncrypted) : '')
       if (!apiKey) throw new Error('请填写 API Key')
-      const provider = createOpenAICompatible({
-        name: 'huiagent-test',
-        baseURL: normalizeBaseUrl(draft.baseUrl),
-        apiKey
-      })
+      const provider = this.createClient('huiagent-test', normalizeBaseUrl(draft.baseUrl), apiKey)
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS)
       try {
@@ -125,5 +220,16 @@ export class ProviderService {
       model: DEFAULT_DEEPSEEK_MODEL,
       isDefault: true
     }
+  }
+
+  private createClient(name: string, baseUrl: string, apiKey: string) {
+    return createOpenAICompatible({
+      name,
+      baseURL: baseUrl,
+      apiKey,
+      headers: {
+        'User-Agent': `HuiAgent/${APP_VERSION}`
+      }
+    })
   }
 }

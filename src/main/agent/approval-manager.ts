@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import type { ApprovalDecision } from '@shared/contracts'
 
 interface PendingApproval {
   runId: string
   toolCallId: string
-  resolve: (allowed: boolean) => void
+  resolve: (decision: ApprovalDecision) => void
   timer: NodeJS.Timeout
   signal?: AbortSignal
   abortListener?: () => void
@@ -18,11 +19,11 @@ export class ApprovalManager {
     runId: string,
     toolCallId: string,
     signal?: AbortSignal
-  ): Promise<boolean> {
-    if (signal?.aborted) return Promise.resolve(false)
+  ): Promise<ApprovalDecision> {
+    if (signal?.aborted) return Promise.resolve('deny')
     const key = `${runId}:${toolCallId}`
     return new Promise((resolve) => {
-      const finish = (allowed: boolean): void => {
+      const finish = (decision: ApprovalDecision): void => {
         const current = this.pending.get(key)
         if (!current) return
         clearTimeout(current.timer)
@@ -30,11 +31,11 @@ export class ApprovalManager {
           current.signal.removeEventListener('abort', current.abortListener)
         }
         this.pending.delete(key)
-        resolve(allowed)
+        resolve(decision)
       }
 
-      const timer = setTimeout(() => finish(false), APPROVAL_TIMEOUT_MS)
-      const abortListener = (): void => finish(false)
+      const timer = setTimeout(() => finish('deny'), APPROVAL_TIMEOUT_MS)
+      const abortListener = (): void => finish('deny')
       signal?.addEventListener('abort', abortListener, { once: true })
       this.pending.set(key, {
         runId,
@@ -47,17 +48,17 @@ export class ApprovalManager {
     })
   }
 
-  resolve(runId: string, toolCallId: string, decision: 'allow' | 'deny'): void {
+  resolve(runId: string, toolCallId: string, decision: ApprovalDecision): void {
     const key = `${runId}:${toolCallId}`
     const approval = this.pending.get(key)
     if (!approval) throw new Error('审批请求已失效，请重新发起对话')
-    approval.resolve(decision === 'allow')
+    approval.resolve(decision)
   }
 
   cancelRun(runId: string): void {
     for (const [key, approval] of this.pending) {
       if (approval.runId === runId) {
-        approval.resolve(false)
+        approval.resolve('deny')
         this.pending.delete(key)
       }
     }

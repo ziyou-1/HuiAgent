@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HuiDatabase } from '../../src/main/db/database'
 
@@ -81,5 +82,252 @@ describe('HuiDatabase', () => {
     )
     expect(record.apiKeyConfigured).toBe(true)
     expect(record.apiKeyEncrypted).toBe('encrypted-secret')
+  })
+
+  it('persists the provider model catalog and the selected session model', () => {
+    const db = database()
+    const provider = db.saveProvider(
+      {
+        name: 'Magpie',
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        model: 'deepseek/deepseek-flash',
+        isDefault: true,
+        models: [
+          { id: 'deepseek/deepseek-flash', name: 'DeepSeek Flash', owner: 'deepseek' },
+          { id: 'group/free-first', name: 'free-first', owner: 'zen' }
+        ]
+      },
+      'encrypted-secret'
+    )
+    const session = db.createSession()
+
+    expect(provider.models).toHaveLength(2)
+    expect(session.model).toBeNull()
+    expect(session.workspacePath).toBeNull()
+    expect(session.permissionMode).toBe('ask')
+    expect(session.goal).toBeNull()
+    expect(session.planMode).toBe(false)
+    expect(session.computerTarget).toBe('agent')
+    expect(db.setSessionModel(session.id, 'group/free-first').model).toBe('group/free-first')
+    expect(db.getSession(session.id)?.model).toBe('group/free-first')
+    expect(db.setSessionPermissionMode(session.id, 'auto').permissionMode).toBe(
+      'auto'
+    )
+    expect(db.getSession(session.id)?.permissionMode).toBe('auto')
+    expect(() =>
+      db.setSessionPermissionMode(session.id, 'invalid' as 'ask')
+    ).toThrow(/无效/)
+    expect(db.setSessionComputerTarget(session.id, 'host').computerTarget).toBe('host')
+    expect(db.getSession(session.id)?.computerTarget).toBe('host')
+    expect(db.setSessionGoal(session.id, '完成输入框增强').goal).toBe(
+      '完成输入框增强'
+    )
+    expect(db.getSession(session.id)?.goal).toBe('完成输入框增强')
+    expect(db.setSessionGoal(session.id, '   ').goal).toBeNull()
+    expect(db.setSessionPlanMode(session.id, true).planMode).toBe(true)
+    expect(db.getSession(session.id)?.planMode).toBe(true)
+    expect(db.setSessionPlanMode(session.id, false).planMode).toBe(false)
+    expect(() =>
+      db.setSessionComputerTarget(session.id, 'remote' as 'host')
+    ).toThrow(/无效/)
+  })
+
+  it('persists sub-agent profiles and separates standalone from delegated sessions', () => {
+    const db = database()
+    const provider = db.saveProvider(
+      {
+        name: 'Mock',
+        baseUrl: 'https://example.com/v1',
+        model: 'mock-model',
+        isDefault: true
+      },
+      'encrypted-secret'
+    )
+    const profile = db.saveAgentProfile({
+      name: '代码助手',
+      description: '读写代码',
+      systemPrompt: '你是代码助手',
+      providerId: provider.id,
+      model: 'mock-model',
+      workspacePath: null,
+      allowedTools: ['read_file', 'write_file'],
+      enabled: true
+    })
+    const standalone = db.createSession(undefined, profile.id)
+    expect(standalone.kind).toBe('standalone')
+    expect(standalone.agentProfileId).toBe(profile.id)
+    expect(standalone.parentSessionId).toBeNull()
+
+    const root = db.createSession()
+    const delegated = db.createDelegatedSession({
+      agentProfileId: profile.id,
+      title: '代码助手 · 检查实现',
+      parentSessionId: root.id,
+      parentRunId: 'run-parent',
+      delegationToolCallId: 'call-1',
+      permissionMode: 'auto'
+    })
+    expect(delegated.kind).toBe('delegated')
+    expect(delegated.parentSessionId).toBe(root.id)
+    expect(delegated.permissionMode).toBe('auto')
+    expect(db.listSessions().map((session) => session.id)).not.toContain(
+      delegated.id
+    )
+
+    const promoted = db.promoteDelegatedSession(delegated.id)
+    expect(promoted.kind).toBe('standalone')
+    expect(promoted.parentSessionId).toBeNull()
+    expect(promoted.delegationToolCallId).toBeNull()
+    expect(promoted.permissionMode).toBe('auto')
+    expect(db.listSessions().map((session) => session.id)).toContain(delegated.id)
+  })
+
+  it('keeps multiple sessions in the same folder and separates folders', () => {
+    const db = database()
+    const firstFolder = 'D:\\Projects\\Alpha'
+    const secondFolder = 'D:\\Projects\\Beta'
+    const first = db.createSession('Alpha 1', null, firstFolder)
+    const second = db.createSession('Alpha 2', null, firstFolder)
+    const third = db.createSession('Beta 1', null, secondFolder)
+
+    expect(first.workspacePath).toBe(firstFolder)
+    expect(second.workspacePath).toBe(firstFolder)
+    expect(third.workspacePath).toBe(secondFolder)
+    expect(
+      db
+        .listSessions()
+        .filter((session) => session.workspacePath === firstFolder)
+        .map((session) => session.id)
+    ).toEqual(expect.arrayContaining([first.id, second.id]))
+  })
+
+  it('tracks task execution state and recovers unfinished runs on restart', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'huiagent-run-state-'))
+    const path = join(directory, 'huiagent.db')
+    let reopened: HuiDatabase | null = null
+    try {
+      const db = new HuiDatabase(path)
+      const session = db.createSession('长任务', null, directory)
+      expect(session.runStatus).toBe('idle')
+
+      db.startSessionRun(session.id)
+      let current = db.getSession(session.id)
+      expect(current?.runStatus).toBe('running')
+      expect(current?.runStartedAt).toBeTruthy()
+
+      db.updateSessionRunProgress(session.id, 23)
+      current = db.getSession(session.id)
+      expect(current?.runStep).toBe(23)
+
+      db.finishSessionRun(session.id, 'completed')
+      current = db.getSession(session.id)
+      expect(current?.runStatus).toBe('completed')
+      expect(current?.runFinishedAt).toBeTruthy()
+      db.close()
+
+      const interruptedDb = new HuiDatabase(path)
+      const next = interruptedDb.createSession('中断任务', null, directory)
+      interruptedDb.startSessionRun(next.id)
+      interruptedDb.close()
+
+      reopened = new HuiDatabase(path)
+      const recovered = reopened.getSession(next.id)
+      expect(recovered?.runStatus).toBe('interrupted')
+      expect(recovered?.runError).toContain('中断')
+      expect(recovered?.runFinishedAt).toBeTruthy()
+    } finally {
+      reopened?.close()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps sub-agent memories private while allowing shared memories', () => {
+    const db = database()
+    const shared = db.saveMemory({
+      scope: 'global',
+      key: '共享',
+      content: '所有 Agent 可见'
+    })
+    const first = db.saveMemory({
+      scope: 'global',
+      key: '私有 A',
+      content: 'Agent A 专属',
+      ownerAgentId: 'agent-a'
+    })
+    db.saveMemory({
+      scope: 'global',
+      key: '私有 B',
+      content: 'Agent B 专属',
+      ownerAgentId: 'agent-b'
+    })
+
+    expect(
+      db.searchMemoriesLike('专属', null, 20, 'agent-a').map((item) => item.id)
+    ).toContain(first.id)
+    expect(
+      db.searchMemoriesLike('专属', null, 20, 'agent-a').map((item) => item.id)
+    ).not.toContain(
+      db.listMemories().find((item) => item.ownerAgentId === 'agent-b')?.id
+    )
+    expect(
+      db.searchMemoriesLike('可见', null, 20, 'agent-a').map((item) => item.id)
+    ).toEqual([shared.id])
+    expect(
+      db.searchMemoriesLike('专属', null, 20, null).map((item) => item.id)
+    ).toEqual([])
+  })
+
+  it('migrates provider and session tables created by older versions', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'huiagent-db-migration-'))
+    const path = join(directory, 'huiagent.db')
+    let migrated: HuiDatabase | null = null
+    try {
+      const legacy = new DatabaseSync(path)
+      legacy.exec(`
+        CREATE TABLE providers (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          base_url TEXT NOT NULL,
+          model TEXT NOT NULL,
+          api_key TEXT NOT NULL,
+          is_default INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO providers VALUES (
+          'legacy-provider', 'Legacy', 'https://example.com/v1', 'legacy-model',
+          'encrypted', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+        );
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          summary_cursor INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO sessions VALUES (
+          'legacy-session', '旧会话', '', 0,
+          '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+        );
+      `)
+      legacy.close()
+
+      migrated = new HuiDatabase(path)
+      expect(migrated.getProvider('legacy-provider')?.models).toEqual([])
+      expect(migrated.getSession('legacy-session')?.model).toBeNull()
+      expect(migrated.getSession('legacy-session')?.computerTarget).toBe('agent')
+      expect(migrated.getSession('legacy-session')?.agentProfileId).toBeNull()
+      expect(migrated.getSession('legacy-session')?.kind).toBe('root')
+      expect(migrated.getSession('legacy-session')?.workspacePath).toBeNull()
+      expect(migrated.getSession('legacy-session')?.permissionMode).toBe('ask')
+      expect(migrated.getSession('legacy-session')?.goal).toBeNull()
+      expect(migrated.getSession('legacy-session')?.planMode).toBe(false)
+      expect(migrated.getSession('legacy-session')?.runStatus).toBe('idle')
+      expect(migrated.setSessionModel('legacy-session', 'legacy-model').model).toBe('legacy-model')
+    } finally {
+      migrated?.close()
+      await rm(directory, { recursive: true, force: true })
+    }
   })
 })

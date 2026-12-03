@@ -1,31 +1,44 @@
 import {
   Brain,
+  BookOpen,
+  Film,
   FolderOpen,
   Info,
+  Layers3,
   Plug,
+  Puzzle,
   SlidersHorizontal,
   Sparkles,
   X
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type {
+  AgentProfile,
   AgentSettings,
   BootstrapData,
   ProviderProfile
 } from '@shared/contracts'
 import { AboutSettings } from './AboutSettings'
 import { AgentSettings as AgentBehaviorSettings } from './AgentSettings'
+import { CapabilitySettings } from './CapabilitySettings'
 import { McpSettings } from './McpSettings'
 import { MemorySettings } from './MemorySettings'
 import { ProviderSettings } from './ProviderSettings'
+import { PluginSettings } from './PluginSettings'
+import { SkillSettings } from './SkillSettings'
 import { WorkspaceSettings } from './WorkspaceSettings'
+import { VideoSettings } from './VideoSettings'
 
 export type SettingsTab =
+  | 'capabilities'
   | 'providers'
   | 'workspace'
   | 'memory'
   | 'mcp'
+  | 'plugins'
+  | 'skills'
   | 'agent'
+  | 'video'
   | 'about'
 
 const tabs: Array<{
@@ -33,11 +46,15 @@ const tabs: Array<{
   label: string
   icon: typeof Sparkles
 }> = [
+  { id: 'capabilities', label: '能力', icon: Layers3 },
   { id: 'providers', label: '模型', icon: Sparkles },
   { id: 'workspace', label: '工作区', icon: FolderOpen },
   { id: 'agent', label: '智能体', icon: SlidersHorizontal },
+  { id: 'video', label: '视频', icon: Film },
   { id: 'memory', label: '记忆', icon: Brain },
   { id: 'mcp', label: 'MCP', icon: Plug },
+  { id: 'plugins', label: '插件', icon: Puzzle },
+  { id: 'skills', label: '技能', icon: BookOpen },
   { id: 'about', label: '关于', icon: Info }
 ]
 
@@ -46,18 +63,22 @@ export function SettingsDialog({
   initialTab,
   boot,
   providers,
+  agentProfiles,
   settings,
   onClose,
   onProvidersChanged,
+  onAgentsChanged,
   onSettingsChanged
 }: {
   open: boolean
   initialTab: SettingsTab
   boot: BootstrapData
   providers: ProviderProfile[]
+  agentProfiles: AgentProfile[]
   settings: AgentSettings
   onClose: () => void
   onProvidersChanged: () => Promise<void>
+  onAgentsChanged: () => Promise<void>
   onSettingsChanged: (settings: AgentSettings) => void
 }): React.JSX.Element | null {
   const [tab, setTab] = useState<SettingsTab>(initialTab)
@@ -113,6 +134,12 @@ export function SettingsDialog({
             <X size={18} />
           </button>
           <div className="settings-scroll">
+            {tab === 'capabilities' && (
+              <CapabilitySettings
+                agentProfiles={agentProfiles}
+                onNavigate={setTab}
+              />
+            )}
             {tab === 'providers' && (
               <ProviderSettings providers={providers} onChanged={onProvidersChanged} />
             )}
@@ -120,10 +147,19 @@ export function SettingsDialog({
               <WorkspaceSettings settings={settings} onSettings={onSettingsChanged} />
             )}
             {tab === 'agent' && (
-              <AgentBehaviorSettings settings={settings} onSettings={onSettingsChanged} />
+              <AgentBehaviorSettings
+                settings={settings}
+                providers={providers}
+                agentProfiles={agentProfiles}
+                onSettings={onSettingsChanged}
+                onAgentsChanged={onAgentsChanged}
+              />
             )}
+            {tab === 'video' && <VideoSettings />}
             {tab === 'memory' && <MemorySettings settings={settings} />}
             {tab === 'mcp' && <McpSettings />}
+            {tab === 'plugins' && <PluginSettings />}
+            {tab === 'skills' && <SkillSettings />}
             {tab === 'about' && <AboutSettings boot={boot} />}
           </div>
         </main>

@@ -1,14 +1,20 @@
 import {
   Check,
+  Download,
   KeyRound,
   LoaderCircle,
   Plus,
+  RefreshCw,
   Star,
   Trash2,
   X
 } from 'lucide-react'
 import { useState } from 'react'
-import type { ProviderDraft, ProviderProfile } from '@shared/contracts'
+import type {
+  MagpieDiscovery,
+  ProviderDraft,
+  ProviderProfile
+} from '@shared/contracts'
 import { DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL } from '@shared/defaults'
 import { errorMessage } from '../../lib/format'
 
@@ -28,10 +34,14 @@ export function ProviderSettings({
   onChanged: () => Promise<void>
 }): React.JSX.Element {
   const [form, setForm] = useState<ProviderDraft | null>(null)
+  const [magpie, setMagpie] = useState<MagpieDiscovery | null>(null)
+  const [magpieModel, setMagpieModel] = useState('')
   const [busy, setBusy] = useState(false)
+  const [magpieBusy, setMagpieBusy] = useState(false)
   const [message, setMessage] = useState<{ type: 'ok' | 'error'; text: string } | null>(null)
 
   const edit = (provider: ProviderProfile): void => {
+    setMagpie(null)
     setForm({
       id: provider.id,
       name: provider.name,
@@ -41,6 +51,72 @@ export function ProviderSettings({
       isDefault: provider.isDefault
     })
     setMessage(null)
+  }
+
+  const openCustomForm = (): void => {
+    setMagpie(null)
+    setForm({ ...emptyForm })
+    setMessage(null)
+  }
+
+  const discoverMagpie = async (): Promise<void> => {
+    setMagpieBusy(true)
+    setForm(null)
+    setMessage(null)
+    try {
+      const discovery = await window.hui.providers.discoverMagpie()
+      if (!discovery.available) {
+        setMagpie(null)
+        setMessage({ type: 'error', text: discovery.message })
+        return
+      }
+      setMagpie(discovery)
+      setMagpieModel(discovery.recommendedModel ?? discovery.models[0]?.id ?? '')
+    } catch (error) {
+      setMessage({ type: 'error', text: errorMessage(error) })
+    } finally {
+      setMagpieBusy(false)
+    }
+  }
+
+  const importMagpie = async (): Promise<void> => {
+    if (!magpieModel) return
+    setMagpieBusy(true)
+    setMessage(null)
+    try {
+      const imported = await window.hui.providers.importMagpie(magpieModel)
+      await onChanged()
+      setMagpie(null)
+      setMessage({
+        type: 'ok',
+        text: `已导入全部 ${imported.models.length} 个模型，默认使用：${imported.model}`
+      })
+    } catch (error) {
+      setMessage({ type: 'error', text: errorMessage(error) })
+    } finally {
+      setMagpieBusy(false)
+    }
+  }
+
+  const syncMagpie = async (): Promise<void> => {
+    setMagpieBusy(true)
+    setMessage(null)
+    try {
+      const synced = await window.hui.providers.syncMagpie()
+      if (!synced) {
+        setMessage({ type: 'error', text: '尚未导入 Magpie 配置' })
+        return
+      }
+      await onChanged()
+      setMessage({
+        type: 'ok',
+        text: `已从 Magpie 同步 ${synced.models.length} 个模型，默认使用：${synced.model}`
+      })
+    } catch (error) {
+      setMessage({ type: 'error', text: errorMessage(error) })
+    } finally {
+      setMagpieBusy(false)
+    }
   }
 
   const save = async (): Promise<void> => {
@@ -79,35 +155,56 @@ export function ProviderSettings({
       <div className="section-heading">
         <div>
           <h3>模型服务</h3>
-          <p>支持 DeepSeek、OpenAI 及任意 OpenAI 兼容接口。密钥只会加密保存在本机。</p>
+          <p>
+            支持 DeepSeek、OpenAI 兼容接口，并可同步本机 Magpie 的全部模型；每个会话可单独切换模型。
+          </p>
         </div>
-        {!form && (
-          <button
-            type="button"
-            className="button primary small"
-            onClick={() => {
-              setForm({ ...emptyForm })
-              setMessage(null)
-            }}
-          >
-            <Plus size={14} />
-            添加配置
-          </button>
+        {!form && !magpie && (
+          <div className="heading-actions">
+            <button
+              type="button"
+              className="button subtle small"
+              disabled={magpieBusy}
+              onClick={() => void discoverMagpie()}
+            >
+              {magpieBusy ? (
+                <LoaderCircle size={14} className="spin" />
+              ) : (
+                <Download size={14} />
+              )}
+              导入全部 Magpie 模型
+            </button>
+            <button
+              type="button"
+              className="button primary small"
+              onClick={openCustomForm}
+            >
+              <Plus size={14} />
+              添加配置
+            </button>
+          </div>
         )}
       </div>
 
-      {providers.length === 0 && !form && (
+      {providers.length === 0 && !form && !magpie && (
         <div className="empty-panel">
           <KeyRound size={24} />
           <strong>还没有模型配置</strong>
-          <p>先接入 DeepSeek，之后随时可以添加其他服务。</p>
-          <button
-            type="button"
-            className="button primary"
-            onClick={() => setForm({ ...emptyForm })}
-          >
-            配置 DeepSeek
-          </button>
+          <p>可以导入正在运行的 Magpie 模型，或手动接入 DeepSeek。</p>
+          <div className="empty-actions">
+            <button
+              type="button"
+              className="button primary"
+              disabled={magpieBusy}
+              onClick={() => void discoverMagpie()}
+            >
+              <Download size={14} />
+              导入全部 Magpie 模型
+            </button>
+            <button type="button" className="button subtle" onClick={openCustomForm}>
+              配置 DeepSeek
+            </button>
+          </div>
         </div>
       )}
 
@@ -127,7 +224,10 @@ export function ProviderSettings({
                   </span>
                 )}
               </div>
-              <span>{provider.model}</span>
+              <span>
+                {provider.model}
+                {provider.models.length > 1 ? ` · 共 ${provider.models.length} 个模型` : ''}
+              </span>
               <small>{provider.baseUrl}</small>
             </div>
             <div className="provider-actions">
@@ -145,6 +245,22 @@ export function ProviderSettings({
                   }}
                 >
                   设为默认
+                </button>
+              )}
+              {provider.name === 'Magpie' && (
+                <button
+                  type="button"
+                  className="button subtle small"
+                  disabled={magpieBusy}
+                  onClick={() => void syncMagpie()}
+                  title="从 Magpie 重新读取全部模型"
+                >
+                  {magpieBusy ? (
+                    <LoaderCircle size={13} className="spin" />
+                  ) : (
+                    <RefreshCw size={13} />
+                  )}
+                  同步
                 </button>
               )}
               <button type="button" className="button subtle small" onClick={() => edit(provider)}>
@@ -170,6 +286,61 @@ export function ProviderSettings({
           </div>
         ))}
       </div>
+
+      {magpie?.available && (
+        <div className="form-card">
+          <div className="form-card-title">
+            <div>
+              <h4>导入全部 Magpie 模型</h4>
+              <p>
+                读取 Magpie 当前网关和调用密钥，将全部 {magpie.models.length}{' '}
+                个模型写入 HuiAgent，并选择一个作为默认模型。
+              </p>
+            </div>
+            <button type="button" className="icon-button" onClick={() => setMagpie(null)}>
+              <X size={17} />
+            </button>
+          </div>
+          <label>
+            <span>默认模型</span>
+            <select
+              aria-label="Magpie 模型"
+              value={magpieModel}
+              onChange={(event) => setMagpieModel(event.target.value)}
+            >
+              {magpie.models.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {model.name} · {model.id}
+                  {model.owner ? ` · ${model.owner}` : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="form-note">
+            网关：{magpie.baseUrl} · 密钥仅在主进程读取并通过 safeStorage 加密保存
+          </div>
+          {message && (
+            <div className={`form-message ${message.type}`}>
+              {message.type === 'ok' ? <Check size={15} /> : <X size={15} />}
+              {message.text}
+            </div>
+          )}
+          <div className="form-actions">
+            <button type="button" className="button subtle" onClick={() => setMagpie(null)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="button primary"
+              disabled={magpieBusy || !magpieModel}
+              onClick={() => void importMagpie()}
+            >
+              {magpieBusy && <LoaderCircle size={14} className="spin" />}
+              导入全部并设为默认
+            </button>
+          </div>
+        </div>
+      )}
 
       {form && (
         <div className="form-card">
@@ -249,7 +420,7 @@ export function ProviderSettings({
         </div>
       )}
 
-      {message && !form && (
+      {message && !form && !magpie && (
         <div className={`form-message ${message.type}`}>
           {message.type === 'ok' ? <Check size={15} /> : <X size={15} />}
           {message.text}
