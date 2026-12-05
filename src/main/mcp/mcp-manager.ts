@@ -11,6 +11,7 @@ import {
 import type { HuiDatabase, McpServerRecord } from '../db/database'
 import type { SecretStore } from '../security/secret-store'
 import type { ToolSpec } from '../tools/types'
+import { abortError } from '../runtime/process'
 
 interface ConnectedServer {
   record: McpServerRecord
@@ -87,15 +88,30 @@ function extractMcpOutput(result: Record<string, unknown>): string {
   return parts.join('\n\n')
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  message: string,
+  options: { signal?: AbortSignal; onTimeout?: () => void } = {}
+): Promise<T> {
+  if (options.signal?.aborted) throw abortError()
   let timer: NodeJS.Timeout | undefined
+  let abortListener: (() => void) | undefined
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), timeoutMs)
+    timer = setTimeout(() => {
+      reject(new Error(message))
+      options.onTimeout?.()
+    }, timeoutMs)
+    abortListener = () => reject(abortError())
+    options.signal?.addEventListener('abort', abortListener, { once: true })
   })
   try {
     return await Promise.race([promise, timeout])
   } finally {
     if (timer) clearTimeout(timer)
+    if (abortListener && options.signal) {
+      options.signal.removeEventListener('abort', abortListener)
+    }
   }
 }
 
@@ -229,19 +245,39 @@ export class McpManager {
           risk: 'network',
           approval: 'always',
           inputSchema: tool.inputSchema,
-          execute: async (input) => {
-            const result = await withTimeout(
-              connection.client.callTool({
-                name: tool.name,
-                arguments:
-                  input && typeof input === 'object' && !Array.isArray(input)
-                    ? (input as Record<string, unknown>)
-                    : {}
-              }),
-              MCP_CALL_TIMEOUT_MS,
-              'MCP 工具调用超时'
-            )
-            return extractMcpOutput(result as unknown as Record<string, unknown>)
+          execute: async (input, context) => {
+            const controller = new AbortController()
+            const forwardAbort = (): void => controller.abort()
+            if (context?.signal?.aborted) controller.abort()
+            else {
+              context?.signal?.addEventListener('abort', forwardAbort, {
+                once: true
+              })
+            }
+            try {
+              const result = await withTimeout(
+                connection.client.callTool(
+                  {
+                    name: tool.name,
+                    arguments:
+                      input && typeof input === 'object' && !Array.isArray(input)
+                        ? (input as Record<string, unknown>)
+                        : {}
+                  },
+                  undefined,
+                  { signal: controller.signal }
+                ),
+                MCP_CALL_TIMEOUT_MS,
+                'MCP 工具调用超时',
+                {
+                  signal: context?.signal,
+                  onTimeout: () => controller.abort()
+                }
+              )
+              return extractMcpOutput(result as unknown as Record<string, unknown>)
+            } finally {
+              context?.signal?.removeEventListener('abort', forwardAbort)
+            }
           }
         })
       }

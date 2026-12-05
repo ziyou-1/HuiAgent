@@ -7,8 +7,10 @@ import type {
   ComputerVerification,
   ComputerWindow
 } from '@shared/contracts'
+import { readFetchBodyLimited } from '../web/safe-fetch'
 
 export const MAX_BRIDGE_ELEMENTS = 700
+export const MAX_BRIDGE_RESPONSE_BYTES = 32 * 1024 * 1024
 
 export interface BridgeEndpoint {
   target: ComputerTarget
@@ -30,6 +32,8 @@ interface BridgeFrameResponse {
   width: number
   height: number
   capturedAt: string
+  activeWindow?: string
+  windows?: ComputerWindow[]
 }
 
 interface BridgeObservationResponse extends BridgeFrameResponse {
@@ -79,7 +83,17 @@ async function requestJson<T>(
     },
     signal: init.signal ?? AbortSignal.timeout(20_000)
   })
-  const raw = await response.text()
+  const declaredLength = Number(response.headers.get('content-length') ?? 0)
+  if (declaredLength > MAX_BRIDGE_RESPONSE_BYTES) {
+    throw new Error('桌面桥响应超过 32 MiB，已拒绝')
+  }
+  const raw = (
+    await readFetchBodyLimited(
+      response,
+      MAX_BRIDGE_RESPONSE_BYTES,
+      '桌面桥响应超过 32 MiB，已拒绝'
+    )
+  ).toString('utf8')
   let payload: unknown
   try {
     payload = raw ? JSON.parse(raw) : null
@@ -161,11 +175,18 @@ export class BridgeClient {
     }
   }
 
-  async frame(endpoint: BridgeEndpoint): Promise<ComputerFrame> {
+  async frame(
+    endpoint: BridgeEndpoint,
+    guard?: (activeWindow: string, windows: ComputerWindow[]) => void
+  ): Promise<ComputerFrame> {
     const payload = await requestJson<BridgeFrameResponse>(endpoint, '/frame', {
       method: 'GET'
     })
     if (!payload.ok || !payload.data) throw new Error('桌面桥没有返回截图')
+    guard?.(
+      typeof payload.activeWindow === 'string' ? payload.activeWindow : '',
+      Array.isArray(payload.windows) ? payload.windows.slice(0, 40) : []
+    )
     return frameFrom(payload, endpoint.target)
   }
 

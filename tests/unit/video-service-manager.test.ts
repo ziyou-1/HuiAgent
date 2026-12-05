@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -89,5 +90,58 @@ describe('VideoServiceManager', () => {
     await expect(
       manager.saveSettings({ ...saved, baseUrl: 'http://192.168.1.10:3000' })
     ).rejects.toThrow(/127\.0\.0\.1|localhost/)
+  })
+
+  it('refreshes a cached readiness flag when dependencies recover', async () => {
+    const { manager, projectRoot } = await fixture()
+    let ready = false
+    const server = createServer((request, response) => {
+      if (request.url === '/api/v1/cut/health') {
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({
+            service: 'autovideo',
+            cutApiVersion: 1,
+            enabled: true,
+            configured: true,
+            queueDriver: 'inline',
+            providerMode: 'mock',
+            previewEnabled: true,
+            mediaRenderEnabled: true,
+            planTtlMs: 1_800_000,
+            maxUploadBytes: 1_073_741_824
+          })
+        )
+        return
+      }
+      response.statusCode = ready ? 200 : 503
+      response.end(ready ? 'ready' : 'warming up')
+    })
+    await new Promise<void>((resolveListen) => {
+      server.listen(0, '127.0.0.1', resolveListen)
+    })
+    try {
+      const address = server.address()
+      if (!address || typeof address === 'string') {
+        throw new Error('test server did not expose a port')
+      }
+      await manager.saveSettings({
+        projectRoot,
+        baseUrl: `http://127.0.0.1:${address.port}`,
+        autoStart: false,
+        idleStopMinutes: 10,
+        startMode: 'electron-node'
+      })
+      expect(await manager.adoptExisting()).toBe(true)
+      expect(manager.status().ready).toBe(false)
+      expect(manager.status().lastError).toMatch(/\/ready/)
+
+      ready = true
+      const refreshed = await manager.refreshStatus()
+      expect(refreshed.ready).toBe(true)
+      expect(refreshed.lastError).toBeNull()
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
   })
 })

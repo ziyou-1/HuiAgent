@@ -54,7 +54,36 @@ describe('AttachmentService', () => {
     await expect(attachments.readStored(stored!)).rejects.toThrow()
   })
 
-  it('enforces attachment count and supported file types', async () => {
+  it('clones finalized attachments into an independent session', async () => {
+    const directory = await temporaryDirectory()
+    const source = join(directory, 'branch-notes.txt')
+    await writeFile(source, '分支附件内容', 'utf8')
+    const attachments = service(directory)
+    await attachments.initialize()
+
+    const [staged] = await attachments.ingestPaths([source])
+    const sourceSessionId = randomUUID()
+    const targetSessionId = randomUUID()
+    const [stored] = await attachments.finalize(
+      [staged!.id],
+      sourceSessionId
+    )
+    const cloned = await attachments.cloneForSession(
+      sourceSessionId,
+      targetSessionId,
+      [stored!]
+    )
+    const copied = cloned.get(stored!.storageKey)
+    expect(copied?.storageKey).toContain(targetSessionId)
+    expect(copied?.storageKey).not.toBe(stored!.storageKey)
+
+    await attachments.removeSession(sourceSessionId)
+    expect((await attachments.readStored(copied!)).toString('utf8')).toBe(
+      '分支附件内容'
+    )
+  })
+
+  it('accepts more than five attachments and rejects unsupported file types', async () => {
     const directory = await temporaryDirectory()
     const attachments = service(directory)
     await attachments.initialize()
@@ -64,7 +93,13 @@ describe('AttachmentService', () => {
       await writeFile(file, `# ${index}`)
       files.push(file)
     }
-    await expect(attachments.ingestPaths(files)).rejects.toThrow(/最多.*5/)
+    const ingested = await attachments.ingestPaths(files)
+    expect(ingested).toHaveLength(6)
+    const stored = await attachments.finalize(
+      ingested.map((attachment) => attachment.id),
+      randomUUID()
+    )
+    expect(stored).toHaveLength(6)
 
     const unsupported = join(directory, 'program.exe')
     await writeFile(unsupported, 'binary')
@@ -90,6 +125,76 @@ describe('AttachmentService', () => {
     await expect(
       attachments.ingestWorkspaceFile(workspace, '../outside.txt')
     ).rejects.toThrow(/工作区/)
+  })
+
+  it('stages videos as original files and resolves them by session', async () => {
+    const directory = await temporaryDirectory()
+    const source = join(directory, 'clip.mp4')
+    const bytes = Buffer.from('fake-mp4-payload')
+    await writeFile(source, bytes)
+    const attachments = service(directory)
+    await attachments.initialize()
+
+    const [staged] = await attachments.ingestPaths([source])
+    expect(staged).toMatchObject({
+      name: 'clip.mp4',
+      kind: 'video',
+      mimeType: 'video/mp4',
+      size: bytes.length
+    })
+    expect(staged?.text).toBeUndefined()
+
+    const sessionId = randomUUID()
+    const [stored] = await attachments.finalize([staged!.id], sessionId)
+    expect((await attachments.readStored(stored!)).equals(bytes)).toBe(true)
+
+    const resolved = await attachments.resolveStored(sessionId, stored!.id)
+    expect(resolved.attachment).toMatchObject({
+      id: stored!.id,
+      name: 'clip.mp4',
+      kind: 'video',
+      storageKey: stored!.storageKey
+    })
+    expect((await readFile(resolved.path)).equals(bytes)).toBe(true)
+    await expect(
+      attachments.resolveStored(randomUUID(), stored!.id)
+    ).rejects.toThrow()
+  })
+
+  it('keeps TypeScript files classified as text, not MPEG transport streams', async () => {
+    const directory = await temporaryDirectory()
+    const source = join(directory, 'module.ts')
+    await writeFile(source, 'export const value: number = 1', 'utf8')
+    const attachments = service(directory)
+    await attachments.initialize()
+
+    const [staged] = await attachments.ingestPaths([source])
+    expect(staged).toMatchObject({
+      name: 'module.ts',
+      kind: 'text',
+      mimeType: 'text/plain'
+    })
+    expect(staged?.text).toContain('export const value')
+  })
+
+  it('stages pasted video bytes without treating them as text', async () => {
+    const directory = await temporaryDirectory()
+    const attachments = service(directory)
+    await attachments.initialize()
+
+    const attachment = await attachments.ingestClipboardFile({
+      name: 'pasted.mov',
+      mimeType: 'video/quicktime',
+      bytes: new Uint8Array([0, 1, 2, 3, 4])
+    })
+
+    expect(attachment).toMatchObject({
+      name: 'pasted.mov',
+      kind: 'video',
+      mimeType: 'video/quicktime',
+      size: 5
+    })
+    expect(attachment.text).toBeUndefined()
   })
 
   it('stages clipboard images as normalized attachments', async () => {

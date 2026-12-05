@@ -1,8 +1,19 @@
 import { _electron as electron, expect, test } from '@playwright/test'
+import type { Page } from '@playwright/test'
+import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import sharp from 'sharp'
 import { HuiDatabase } from '../../src/main/db/database'
 
@@ -121,6 +132,54 @@ async function startMockModel(): Promise<{ server: Server; baseUrl: string; requ
   }
 }
 
+async function startBranchMockModel(): Promise<{
+  server: Server
+  baseUrl: string
+}> {
+  const server = createServer((request, response) => {
+    if (request.method !== 'POST') {
+      response.writeHead(404).end()
+      return
+    }
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => chunks.push(chunk))
+    request.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        messages?: Array<{
+          role?: string
+          content?: string | Array<{ type?: string; text?: string }>
+        }>
+      }
+      const latest = [...(body.messages ?? [])]
+        .reverse()
+        .find((message) => message.role === 'user')?.content
+      const text =
+        typeof latest === 'string'
+          ? latest
+          : (latest ?? []).map((part) => part.text ?? '').join('\n')
+      response.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive'
+      })
+      response.write(completionChunk({ role: 'assistant', content: '' }))
+      response.write(completionChunk({ content: `回复：${text}` }))
+      response.write(completionChunk({}, 'stop'))
+      response.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('Mock server failed to bind')
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${address.port}/v1`
+  }
+}
+
 async function startSubagentMockModel(): Promise<{
   server: Server
   baseUrl: string
@@ -233,6 +292,133 @@ async function startSubagentMockModel(): Promise<{
   }
 }
 
+async function startVideoDelegationMockModel(): Promise<{
+  server: Server
+  baseUrl: string
+}> {
+  let rootCalls = 0
+  let childCalls = 0
+  const server = createServer((request, response) => {
+    if (request.method !== 'POST') {
+      response.writeHead(404).end()
+      return
+    }
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => chunks.push(chunk))
+    request.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        system?: string
+        messages?: Array<{
+          role?: string
+          content?: string | Array<{ type?: string; text?: string }>
+        }>
+      }
+      const firstMessage = body.messages?.find(
+        (message) => message.role === 'system'
+      )
+      const system =
+        body.system ??
+        (typeof firstMessage?.content === 'string'
+          ? firstMessage.content
+          : (firstMessage?.content ?? [])
+              .map((item) => item.text ?? '')
+              .join('\n'))
+      const isChild = system.includes('当前 Agent：VideoCreatorAgent')
+      response.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive'
+      })
+      response.write(completionChunk({ role: 'assistant', content: '' }))
+
+      const toolCall = (name: string, args: Record<string, unknown>): void => {
+        response.write(
+          completionChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: `call_video_${isChild ? 'child' : 'root'}_${Date.now()}`,
+                type: 'function',
+                function: {
+                  name,
+                  arguments: JSON.stringify(args)
+                }
+              }
+            ]
+          })
+        )
+        response.write(completionChunk({}, 'tool_calls'))
+      }
+
+      if (isChild) {
+        childCalls += 1
+        if (childCalls === 1) {
+          toolCall('trendlume_create_video', {
+            mode: 'knowledge',
+            title: '委派视频',
+            topic: '测试主题'
+          })
+        } else if (childCalls === 2) {
+          toolCall('trendlume_approve_task', { taskId: 'task-e2e' })
+        } else if (childCalls === 3) {
+          toolCall('trendlume_start_production', { taskId: 'task-e2e' })
+        } else if (childCalls === 4) {
+          toolCall('trendlume_check_artifact', {
+            taskId: 'task-e2e',
+            jobId: 'job-e2e',
+            artifactId: 'artifact-e2e'
+          })
+        } else if (childCalls === 5) {
+          toolCall('trendlume_check_compliance', {
+            taskId: 'task-e2e',
+            jobId: 'job-e2e',
+            artifactId: 'artifact-e2e'
+          })
+        } else if (childCalls === 6) {
+          toolCall('trendlume_export', {
+            taskId: 'task-e2e',
+            jobId: 'job-e2e',
+            artifactId: 'artifact-e2e',
+            outputName: '委派视频'
+          })
+        } else {
+          response.write(
+            completionChunk({
+              content: 'VideoCreatorAgent 已完成视频制作、审核并导出成片。'
+            })
+          )
+          response.write(completionChunk({}, 'stop'))
+        }
+      } else {
+        rootCalls += 1
+        if (rootCalls === 1) {
+          toolCall('delegate_to_agent', {
+            agentName: 'VideoCreatorAgent',
+            task: '制作一条关于测试主题的 9:16 知识短视频，完成审核并导出。',
+            expectedOutput: '说明成片导出路径和审核结果'
+          })
+        } else {
+          response.write(
+            completionChunk({ content: '根 Agent 已收到视频创作结果。' })
+          )
+          response.write(completionChunk({}, 'stop'))
+        }
+      }
+      response.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('Mock server failed to bind')
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${address.port}/v1`
+  }
+}
+
 async function startLongRunMockModel(steps = 25): Promise<{
   server: Server
   baseUrl: string
@@ -340,6 +526,237 @@ async function startConcurrentMockModel(): Promise<{
   return {
     server,
     baseUrl: `http://127.0.0.1:${address.port}/v1`
+  }
+}
+
+async function startMockTrendlume(): Promise<{
+  server: Server
+  baseUrl: string
+  videoPath: string
+}> {
+  const directory = await mkdtemp(join(tmpdir(), 'huiagent-trendlume-mock-'))
+  const videoPath = join(directory, 'video.mp4')
+  await new Promise<void>((resolve, reject) => {
+    const child = execFile(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=green:s=180x320:d=1',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:duration=1',
+        '-shortest',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        videoPath
+      ],
+      (error) => (error ? reject(error) : resolve())
+    )
+    child.stderr?.resume()
+  })
+  const videoBytes = await readFile(videoPath)
+  const videoInfo = await stat(videoPath)
+  let approved = false
+  let aspectRatio = '9:16'
+  const artifact = {
+    id: 'artifact-e2e',
+    job_id: 'job-e2e',
+    task_id: 'task-e2e',
+    step_run_id: 'step-e2e',
+    asset_id: 'asset-e2e',
+    kind: 'final_video',
+    relative_path: 'exports/final.mp4',
+    size_bytes: videoInfo.size,
+    sha256: createHash('sha256').update(videoBytes).digest('hex'),
+    media_info: { duration_seconds: 1, width: 180, height: 320 },
+    source: 'rendered',
+    created_at: '2026-12-04T00:00:00.000Z'
+  }
+  const task = () => ({
+    id: 'task-e2e',
+    project_id: 'project-e2e',
+    title: 'E2E 视频',
+    description: '测试视频',
+    editorial_status: approved ? 'approved' : 'draft',
+    production_status: 'completed',
+    generation_settings: { recipe_id: 'knowledge_quick' },
+    publishing_settings: {},
+    detail: {
+      type: 'knowledge',
+      topic: '测试主题',
+      claims: [],
+      sources: []
+    },
+    scenes: [
+      {
+        id: 'scene-e2e',
+        task_id: 'task-e2e',
+        sequence_index: 0,
+        narration_text: '这是一段测试旁白。',
+        visual_prompt: '绿色背景',
+        duration_seconds: 1,
+        source_refs: [],
+        claim_refs: [],
+        media_asset_id: 'asset-e2e',
+        audio_asset_id: 'audio-e2e',
+        rendered_segment_asset_id: 'segment-e2e'
+      }
+    ],
+    created_at: '2026-12-04T00:00:00.000Z',
+    updated_at: '2026-12-04T00:00:00.000Z'
+  })
+  const job = () => ({
+    id: 'job-e2e',
+    task_id: 'task-e2e',
+    job_type: 'full_pipeline',
+    status: 'completed',
+    current_stage: 'export',
+    progress: 100,
+    result: { final_video_asset_id: 'asset-e2e' },
+    error_message: null,
+    checkpoint: {},
+    stages: [],
+    artifacts: [artifact],
+    created_at: '2026-12-04T00:00:00.000Z',
+    updated_at: '2026-12-04T00:00:00.000Z'
+  })
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+    const send = (data: unknown, status = 200): void => {
+      response.writeHead(status, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ data }))
+    }
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => chunks.push(chunk))
+    request.on('end', () => {
+      const body = chunks.length
+        ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<
+            string,
+            unknown
+          >)
+        : {}
+      if (request.method === 'GET' && url.pathname === '/api/v1/health') {
+        send({ app: 'Trendlume', version: '0.3.0', status: 'ok' })
+        return
+      }
+      if (request.method === 'POST' && url.pathname === '/api/v1/projects') {
+        aspectRatio =
+          typeof body.aspect_ratio === 'string' ? body.aspect_ratio : '9:16'
+        send({
+          id: 'project-e2e',
+          name: body.name,
+          description: body.description ?? '',
+          mode: body.mode,
+          status: 'configured',
+          aspect_ratio: aspectRatio,
+          default_production_settings: {},
+          profile: {},
+          created_at: '2026-12-04T00:00:00.000Z',
+          updated_at: '2026-12-04T00:00:00.000Z'
+        })
+        return
+      }
+      if (request.method === 'GET' && url.pathname === '/api/v1/projects/project-e2e') {
+        send({
+          id: 'project-e2e',
+          name: 'E2E 视频',
+          description: '',
+          mode: 'knowledge',
+          status: 'configured',
+          aspect_ratio: aspectRatio,
+          default_production_settings: {},
+          profile: {},
+          created_at: '',
+          updated_at: ''
+        })
+        return
+      }
+      if (
+        request.method === 'POST' &&
+        url.pathname === '/api/v1/projects/project-e2e/tasks'
+      ) {
+        send(task())
+        return
+      }
+      if (request.method === 'GET' && url.pathname === '/api/v1/tasks/recipes') {
+        send([{ recipe_id: 'knowledge_quick', name: '知识快速方案' }])
+        return
+      }
+      if (request.method === 'GET' && url.pathname === '/api/v1/tasks/task-e2e') {
+        send(task())
+        return
+      }
+      if (
+        request.method === 'GET' &&
+        url.pathname === '/api/v1/tasks/task-e2e/readiness'
+      ) {
+        send({ task_id: 'task-e2e', mode: 'knowledge', ready: true, checks: [] })
+        return
+      }
+      if (
+        request.method === 'GET' &&
+        url.pathname === '/api/v1/tasks/task-e2e/jobs'
+      ) {
+        send([job()])
+        return
+      }
+      if (
+        request.method === 'POST' &&
+        url.pathname === '/api/v1/tasks/task-e2e/approve'
+      ) {
+        approved = true
+        send(task())
+        return
+      }
+      if (
+        request.method === 'POST' &&
+        url.pathname === '/api/v1/tasks/task-e2e/jobs'
+      ) {
+        send(job())
+        return
+      }
+      if (
+        request.method === 'GET' &&
+        url.pathname === '/api/v1/workflow-jobs/job-e2e'
+      ) {
+        send(job())
+        return
+      }
+      if (
+        request.method === 'GET' &&
+        url.pathname === '/api/v1/artifacts/artifact-e2e/download'
+      ) {
+        response.writeHead(200, {
+          'content-type': 'video/mp4',
+          'content-length': String(videoBytes.length)
+        })
+        response.end(videoBytes)
+        return
+      }
+      send({ message: `Unhandled mock route ${request.method} ${url.pathname}` }, 404)
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('Mock server failed to bind')
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    videoPath
   }
 }
 
@@ -648,6 +1065,8 @@ test('runs different sessions concurrently', async () => {
 test('creates a standalone sub-agent, delegates work and promotes the child session', async () => {
   const mock = await startSubagentMockModel()
   const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-subagent-e2e-'))
+  const subagentFolder = join(dataDir, 'SubagentWorkspace')
+  await mkdir(subagentFolder, { recursive: true })
   const electronApp = await electron.launch({
     args: ['.'],
     env: {
@@ -684,7 +1103,25 @@ test('creates a standalone sub-agent, delegates work and promotes the child sess
     await page.getByTitle('关闭').click()
 
     await page.locator('.agent-item').filter({ hasText: '代码助手' }).click()
-    await page.getByRole('button', { name: '新建 代码助手 会话' }).click()
+    await expect(
+      page.locator('.agent-item.active').filter({ hasText: '代码助手' })
+    ).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: '新建 代码助手 会话' })
+    ).toBeVisible()
+    await electronApp.evaluate(
+      ({ dialog }, folder) => {
+        dialog.showOpenDialog = (async () => ({
+          canceled: false,
+          filePaths: [folder]
+        })) as typeof dialog.showOpenDialog
+      },
+      subagentFolder
+    )
+    await page.getByTitle('在新的文件夹中新建会话').click()
+    await expect(
+      page.locator('.folder-group').filter({ hasText: 'SubagentWorkspace' })
+    ).toBeVisible()
     await expect(page.locator('.welcome h2')).toContainText('代码助手')
     await page
       .getByPlaceholder('给 代码助手 发消息…')
@@ -719,6 +1156,513 @@ test('creates a standalone sub-agent, delegates work and promotes the child sess
     await electronApp.close()
     await new Promise<void>((resolve) => mock.server.close(() => resolve()))
     await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+async function runDirectTool(
+  page: Page,
+  sessionId: string,
+  toolKey: string,
+  input: Record<string, unknown>
+): Promise<{ status: string; output: string; error: string | null }> {
+  await page.evaluate(
+    async ({ sessionId: id, toolKey: key, input: value }) => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            chat: {
+              runTool(input: {
+                sessionId: string
+                toolKey: string
+                input: unknown
+              }): Promise<{ runId: string }>
+            }
+          }
+        }
+      ).hui
+      await hui.chat.runTool({ sessionId: id, toolKey: key, input: value })
+    },
+    { sessionId, toolKey, input }
+  )
+  for (let attempt = 0; attempt < 240; attempt += 1) {
+    const part = await page.evaluate(
+      async ({ sessionId: id, toolKey: key }) => {
+        const hui = (
+          globalThis as unknown as {
+            hui: {
+              sessions: {
+                messages(id: string): Promise<
+                  Array<{
+                    parts: Array<{
+                      type: string
+                      toolName?: string
+                      status?: string
+                      output?: string
+                      error?: string
+                    }>
+                  }>
+                >
+              }
+            }
+          }
+        ).hui
+        const messages = await hui.sessions.messages(id)
+        return (
+          messages
+            .flatMap((message) => message.parts)
+            .filter(
+              (item) => item.type === 'tool' && item.toolName === key
+            )
+            .at(-1) ?? null
+        )
+      },
+      { sessionId, toolKey }
+    )
+    if (
+      part &&
+      ['completed', 'error', 'denied', 'cancelled'].includes(
+        part.status ?? ''
+      )
+    ) {
+      return {
+        status: part.status ?? '',
+        output: part.output ?? '',
+        error: part.error ?? null
+      }
+    }
+    await page.waitForTimeout(100)
+  }
+  throw new Error(`Tool ${toolKey} did not finish`)
+}
+
+test('runs VideoCreatorAgent in a standalone session and enforces review before export', async () => {
+  const mock = await startMockModel()
+  const trendlume = await startMockTrendlume()
+  const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-videocreator-e2e-'))
+  const electronApp = await electron.launch({
+    args: ['.'],
+    env: {
+      ...process.env,
+      HUIAGENT_DATA_DIR: dataDir,
+      HUIAGENT_TRENDLUME_BASE_URL: trendlume.baseUrl,
+      ELECTRON_DISABLE_SECURITY_WARNINGS: 'true'
+    }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await expect(page.getByText('你好，我是 HuiAgent')).toBeVisible()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '添加配置' }).click()
+    await page.getByLabel('配置名称').fill('VideoCreator Mock')
+    await page.getByLabel('模型名称').fill('mock-model')
+    await page.getByLabel('Base URL').fill(mock.baseUrl)
+    await page.getByLabel('API Key').fill('sk-test')
+    await page.getByRole('button', { name: '保存配置' }).click()
+    await expect(page.getByText('模型配置已保存')).toBeVisible()
+    await page.getByTitle('关闭').click()
+
+    const videoAgent = page
+      .locator('.agent-item')
+      .filter({ hasText: 'VideoCreatorAgent' })
+    await expect(videoAgent).toBeVisible()
+    await videoAgent.click()
+    await page
+      .getByRole('button', { name: '新建 VideoCreatorAgent 会话' })
+      .click()
+    await expect(page.locator('.welcome h2')).toContainText('VideoCreatorAgent')
+
+    const ids = await page.evaluate(async () => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            agents: {
+              list(): Promise<Array<{ id: string; name: string }>>
+            }
+            sessions: {
+              list(): Promise<
+                Array<{
+                  id: string
+                  agentProfileId: string | null
+                }>
+              >
+            }
+          }
+        }
+      ).hui
+      const profile = (await hui.agents.list()).find(
+        (item) => item.name === 'VideoCreatorAgent'
+      )
+      const session = (await hui.sessions.list()).find(
+        (item) => item.agentProfileId === profile?.id
+      )
+      return {
+        profileId: profile?.id ?? '',
+        sessionId: session?.id ?? ''
+      }
+    })
+    expect(ids.profileId).toBeTruthy()
+    expect(ids.sessionId).toBeTruthy()
+
+    await page.evaluate(
+      async ({ sessionId }) => {
+        const hui = (
+          globalThis as unknown as {
+            hui: {
+              sessions: {
+                setPermissionMode(
+                  id: string,
+                  mode: string
+                ): Promise<unknown>
+              }
+            }
+          }
+        ).hui
+        await hui.sessions.setPermissionMode(sessionId, 'full')
+      },
+      { sessionId: ids.sessionId }
+    )
+
+    const created = await runDirectTool(
+      page,
+      ids.sessionId,
+      'trendlume_create_video',
+      {
+        mode: 'knowledge',
+        title: 'E2E 视频',
+        topic: '测试主题'
+      }
+    )
+    expect(created.status).toBe('completed')
+    expect(created.output).toContain('task-e2e')
+
+    expect(
+      (
+        await runDirectTool(
+          page,
+          ids.sessionId,
+          'trendlume_approve_task',
+          { taskId: 'task-e2e' }
+        )
+      ).status
+    ).toBe('completed')
+    await runDirectTool(page, ids.sessionId, 'trendlume_start_production', {
+      taskId: 'task-e2e'
+    })
+    await runDirectTool(page, ids.sessionId, 'trendlume_get_job', {
+      jobId: 'job-e2e'
+    })
+    const technical = await runDirectTool(
+      page,
+      ids.sessionId,
+      'trendlume_check_artifact',
+      {
+        taskId: 'task-e2e',
+        jobId: 'job-e2e',
+        artifactId: 'artifact-e2e'
+      }
+    )
+    expect(technical.status).toBe('completed')
+    expect(JSON.parse(technical.output).status).toBe('passed')
+
+    const blocked = await runDirectTool(
+      page,
+      ids.sessionId,
+      'trendlume_export',
+      {
+        taskId: 'task-e2e',
+        jobId: 'job-e2e',
+        artifactId: 'artifact-e2e',
+        outputName: 'E2E 成片'
+      }
+    )
+    expect(blocked.status).toBe('error')
+    expect(blocked.error).toContain('不允许导出')
+
+    const compliance = await runDirectTool(
+      page,
+      ids.sessionId,
+      'trendlume_check_compliance',
+      {
+        taskId: 'task-e2e',
+        jobId: 'job-e2e',
+        artifactId: 'artifact-e2e'
+      }
+    )
+    expect(compliance.status).toBe('completed')
+    expect(JSON.parse(compliance.output).status).toBe('passed')
+
+    const exported = await runDirectTool(
+      page,
+      ids.sessionId,
+      'trendlume_export',
+      {
+        taskId: 'task-e2e',
+        jobId: 'job-e2e',
+        artifactId: 'artifact-e2e',
+        outputName: 'E2E 成片'
+      }
+    )
+    expect(exported.status).toBe('completed')
+    const exportResult = JSON.parse(exported.output) as {
+      exported: boolean
+      path: string
+      reportPath: string
+    }
+    expect(exportResult.exported).toBe(true)
+    expect((await stat(exportResult.path)).size).toBeGreaterThan(0)
+    const report = JSON.parse(
+      await readFile(exportResult.reportPath, 'utf8')
+    ) as { review: { overallStatus: string } }
+    expect(report.review.overallStatus).toBe('passed')
+    const exportedMessage = await page.evaluate(async (sessionId) => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            sessions: {
+              messages(id: string): Promise<
+                Array<{
+                  parts: Array<{
+                    type: string
+                    toolName?: string
+                    status?: string
+                  }>
+                }>
+              >
+            }
+          }
+        }
+      ).hui
+      const messages = await hui.sessions.messages(sessionId)
+      return messages
+        .flatMap((message) => message.parts)
+        .some(
+          (part) =>
+            part.type === 'tool' &&
+            part.toolName === 'trendlume_export' &&
+            part.status === 'completed'
+        )
+    }, ids.sessionId)
+    expect(exportedMessage).toBe(true)
+
+    await page.evaluate(
+      async ({ profileId }) => {
+        const hui = (
+          globalThis as unknown as {
+            hui: {
+              agents: {
+                setEnabled(id: string, enabled: boolean): Promise<unknown>
+              }
+            }
+          }
+        ).hui
+        await hui.agents.setEnabled(profileId, false)
+      },
+      { profileId: ids.profileId }
+    )
+    const enabled = await page.evaluate(async () => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            agents: {
+              list(): Promise<Array<{ name: string; enabled: boolean }>>
+            }
+          }
+        }
+      ).hui
+      return (await hui.agents.list()).find(
+        (item) => item.name === 'VideoCreatorAgent'
+      )?.enabled
+    })
+    expect(enabled).toBe(false)
+    await page.reload()
+    await expect(
+      page.locator('.agent-item.disabled').filter({ hasText: 'VideoCreatorAgent' })
+    ).toBeDisabled()
+  } finally {
+    await electronApp.close()
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()))
+    await new Promise<void>((resolve) =>
+      trendlume.server.close(() => resolve())
+    )
+    await rm(dataDir, { recursive: true, force: true })
+    await rm(dirname(trendlume.videoPath), {
+      recursive: true,
+      force: true
+    })
+  }
+})
+
+test('delegates a video task to VideoCreatorAgent and promotes the child session', async () => {
+  const mock = await startVideoDelegationMockModel()
+  const trendlume = await startMockTrendlume()
+  const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-video-delegation-e2e-'))
+  const electronApp = await electron.launch({
+    args: ['.'],
+    env: {
+      ...process.env,
+      HUIAGENT_DATA_DIR: dataDir,
+      HUIAGENT_TRENDLUME_BASE_URL: trendlume.baseUrl,
+      ELECTRON_DISABLE_SECURITY_WARNINGS: 'true'
+    }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await expect(page.getByText('你好，我是 HuiAgent')).toBeVisible()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '添加配置' }).click()
+    await page.getByLabel('配置名称').fill('Video Delegation Mock')
+    await page.getByLabel('模型名称').fill('mock-model')
+    await page.getByLabel('Base URL').fill(mock.baseUrl)
+    await page.getByLabel('API Key').fill('sk-test')
+    await page.getByRole('button', { name: '保存配置' }).click()
+    await expect(page.getByText('模型配置已保存')).toBeVisible()
+    await page.getByTitle('关闭').click()
+
+    await page.locator('.agent-item').filter({ hasText: 'HuiAgent' }).click()
+    await page.getByRole('button', { name: '新建 HuiAgent 会话' }).click()
+    const sessionId = await page.evaluate(async () => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            sessions: {
+              list(): Promise<Array<{ id: string; agentProfileId: string | null }>>
+            }
+          }
+        }
+      ).hui
+      return (await hui.sessions.list()).find(
+        (item) => item.agentProfileId === null
+      )?.id
+    })
+    expect(sessionId).toBeTruthy()
+    await page.evaluate(async (id) => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            sessions: {
+              setPermissionMode(sessionId: string, mode: string): Promise<unknown>
+            }
+          }
+        }
+      ).hui
+      await hui.sessions.setPermissionMode(id, 'full')
+    }, sessionId!)
+
+    await page
+      .getByPlaceholder('给 HuiAgent 发消息…')
+      .fill('请委派 VideoCreatorAgent 制作并导出视频')
+    await page.getByTitle('发送').click()
+    await expect(page.getByText('根 Agent 已收到视频创作结果。')).toBeVisible()
+
+    const card = page
+      .locator('.delegation-card')
+      .filter({ hasText: 'VideoCreatorAgent' })
+    await expect(card).toContainText('子任务已完成')
+    await expect(card).toContainText('VideoCreatorAgent 已完成视频制作、审核并导出成片。')
+    await expect(card).toContainText('返回给根 Agent')
+
+    const child = await page.evaluate(async (id) => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            sessions: {
+              messages(id: string): Promise<
+                Array<{
+                  parts: Array<{
+                    type: string
+                    toolName?: string
+                    delegation?: {
+                      childSessionId: string
+                      childRunId: string
+                      agentName: string
+                    }
+                  }>
+                }>
+              >
+            }
+          }
+        }
+      ).hui
+      const messages = await hui.sessions.messages(id)
+      const part = messages
+        .flatMap((message) => message.parts)
+        .find((item) => item.delegation)
+      if (!part?.delegation) return null
+      const childMessages = await hui.sessions.messages(
+        part.delegation.childSessionId
+      )
+      return {
+        ...part.delegation,
+        tools: childMessages
+          .flatMap((message) => message.parts)
+          .filter((item) => item.type === 'tool')
+          .map((item) => item.toolName)
+      }
+    }, sessionId!)
+    expect(child).toMatchObject({ agentName: 'VideoCreatorAgent' })
+    expect(child?.tools).toEqual(
+      expect.arrayContaining([
+        'trendlume_create_video',
+        'trendlume_start_production',
+        'trendlume_check_artifact',
+        'trendlume_check_compliance',
+        'trendlume_export'
+      ])
+    )
+
+    const hidden = await page.evaluate(async (childSessionId) => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            sessions: { list(): Promise<Array<{ id: string }>> }
+          }
+        }
+      ).hui
+      return (await hui.sessions.list()).some(
+        (session) => session.id === childSessionId
+      )
+    }, child!.childSessionId)
+    expect(hidden).toBe(false)
+
+    await card.getByRole('button', { name: '转为独立会话' }).click()
+    await expect(
+      page.locator('.agent-item.active').filter({ hasText: 'VideoCreatorAgent' })
+    ).toBeVisible()
+    const promoted = await page.evaluate(async (childSessionId) => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            sessions: {
+              list(): Promise<
+                Array<{
+                  id: string
+                  kind: string
+                  parentSessionId: string | null
+                }>
+              >
+            }
+          }
+        }
+      ).hui
+      return (await hui.sessions.list()).find(
+        (session) => session.id === childSessionId
+      )
+    }, child!.childSessionId)
+    expect(promoted).toMatchObject({
+      kind: 'standalone',
+      parentSessionId: null
+    })
+    await page.screenshot({ path: 'test-results/video-delegation.png' })
+  } finally {
+    await electronApp.close()
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()))
+    await new Promise<void>((resolve) =>
+      trendlume.server.close(() => resolve())
+    )
+    await rm(dataDir, { recursive: true, force: true })
+    await rm(dirname(trendlume.videoPath), { recursive: true, force: true })
   }
 })
 
@@ -854,16 +1798,86 @@ test('creates and reuses a conversation folder chosen from the sidebar', async (
   }
 })
 
+test('shows enabled skills in the slash menu', async () => {
+  const mock = await startMockModel()
+  const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-skill-slash-e2e-'))
+  const skillDir = join(dataDir, 'grilling')
+  await mkdir(skillDir, { recursive: true })
+  await writeFile(
+    join(skillDir, 'SKILL.md'),
+    [
+      '---',
+      'name: grilling',
+      'description: Stress-test a plan with focused questions.',
+      '---',
+      '',
+      '# Grilling',
+      '',
+      'Ask direct questions until the plan has no unresolved assumptions.'
+    ].join('\n'),
+    'utf8'
+  )
+
+  const electronApp = await electron.launch({
+    args: ['.'],
+    env: {
+      ...process.env,
+      HUIAGENT_DATA_DIR: dataDir,
+      ELECTRON_DISABLE_SECURITY_WARNINGS: 'true'
+    }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await expect(page.getByText('你好，我是 HuiAgent')).toBeVisible()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '模型', exact: true }).click()
+    await page.getByRole('button', { name: '添加配置' }).click()
+    await page.getByLabel('配置名称').fill('Skill Slash Mock')
+    await page.getByLabel('模型名称').fill('mock-model')
+    await page.getByLabel('Base URL').fill(mock.baseUrl)
+    await page.getByLabel('API Key').fill('sk-test')
+    await page.getByRole('button', { name: '保存配置' }).click()
+    await expect(page.getByText('模型配置已保存')).toBeVisible()
+    await page.getByRole('button', { name: '技能', exact: true }).click()
+    await electronApp.evaluate(
+      ({ dialog }, source) => {
+        dialog.showOpenDialog = (async () => ({
+          canceled: false,
+          filePaths: [source]
+        })) as typeof dialog.showOpenDialog
+      },
+      skillDir
+    )
+    await page.getByRole('button', { name: '选择本地文件夹' }).click()
+    await expect(page.getByText('已安装技能 grilling')).toBeVisible()
+    await page.getByTitle('关闭').click()
+
+    const textarea = page.getByPlaceholder('给 HuiAgent 发消息…')
+    await textarea.fill('/gri')
+    const skillItem = page.locator('.slash-item').filter({ hasText: 'grilling' })
+    await expect(skillItem).toBeVisible()
+    await skillItem.click()
+    await expect(textarea).toHaveValue('使用技能「grilling」：')
+  } finally {
+    await electronApp.close()
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()))
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
 test('composer supports files, mentions, goal, plan, slash tools, export and feedback', async () => {
   const mock = await startMockModel()
   const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-composer-e2e-'))
   const workspace = join(dataDir, 'Project')
   const notes = join(workspace, 'notes.txt')
   const readme = join(workspace, 'README.md')
+  const video = join(workspace, 'clip.mp4')
   const zipPath = join(dataDir, 'conversation.zip')
   await mkdir(workspace, { recursive: true })
   await writeFile(notes, 'hello from notes', 'utf8')
   await writeFile(readme, '# Composer project', 'utf8')
+  await writeFile(video, Buffer.from('fake mp4 payload'))
   const db = new HuiDatabase(join(dataDir, 'huiagent.db'))
   db.saveSettings({ ...db.getSettings(), workspacePath: workspace })
   db.close()
@@ -917,6 +1931,25 @@ test('composer supports files, mentions, goal, plan, slash tools, export and fee
     await notesBadge.getByTitle('移除附件').click()
     await expect(notesBadge).toHaveCount(0)
 
+    await electronApp.evaluate(
+      ({ dialog }, filePath) => {
+        dialog.showOpenDialog = (async () => ({
+          canceled: false,
+          filePaths: [filePath]
+        })) as typeof dialog.showOpenDialog
+      },
+      video
+    )
+    await page.getByRole('button', { name: '更多功能' }).click()
+    await page.getByRole('menuitem', { name: /添加文件/ }).click()
+    const videoBadge = page
+      .locator('.composer-attachments .attachment-badge.video')
+      .filter({ hasText: 'clip.mp4' })
+    await expect(videoBadge).toBeVisible()
+    await expect(videoBadge).toContainText('视频')
+    await videoBadge.getByTitle('移除附件').click()
+    await expect(videoBadge).toHaveCount(0)
+
     const clipboardPng = (
       await sharp({
         create: {
@@ -965,6 +1998,73 @@ test('composer supports files, mentions, goal, plan, slash tools, export and fee
     await clipboardBadge.getByTitle('移除附件').click()
     await expect(clipboardBadge).toHaveCount(0)
 
+    await page.evaluate(
+      `(() => {
+        const bytes = new Uint8Array([0, 1, 2, 3])
+        const file = new File([bytes], 'pasted.mp4', { type: 'video/mp4' })
+        const transfer = new DataTransfer()
+        transfer.items.add(file)
+        const textarea = document.querySelector('.composer textarea')
+        if (!textarea) throw new Error('composer textarea not found')
+        textarea.dispatchEvent(
+          new ClipboardEvent('paste', {
+            clipboardData: transfer,
+            bubbles: true,
+            cancelable: true
+          })
+        )
+      })()`
+    )
+    const pastedVideoBadge = page
+      .locator('.composer-attachments .attachment-badge.video')
+      .filter({ hasText: 'pasted.mp4' })
+    await expect(pastedVideoBadge).toBeVisible()
+    await pastedVideoBadge.getByTitle('移除附件').click()
+    await expect(pastedVideoBadge).toHaveCount(0)
+
+    await page.evaluate(
+      `(() => {
+        const bytes = new Uint8Array([4, 5, 6, 7])
+        const file = new File([bytes], 'dropped.mp4', { type: 'video/mp4' })
+        const transfer = new DataTransfer()
+        transfer.items.add(file)
+        window.__huiTestFileTransfer = transfer
+        const composer = document.querySelector('.composer')
+        if (!composer) throw new Error('composer not found')
+        composer.dispatchEvent(
+          new DragEvent('dragenter', {
+            dataTransfer: transfer,
+            bubbles: true,
+            cancelable: true
+          })
+        )
+      })()`
+    )
+    await expect(page.getByText('松开以添加图片、视频或文件')).toBeVisible()
+    await page.evaluate(
+      `(() => {
+        const transfer = window.__huiTestFileTransfer
+        const composer = document.querySelector('.composer')
+        if (!transfer || !composer) throw new Error('drag test state missing')
+        for (const type of ['dragover', 'drop']) {
+          composer.dispatchEvent(
+            new DragEvent(type, {
+              dataTransfer: transfer,
+              bubbles: true,
+              cancelable: true
+            })
+          )
+        }
+        delete window.__huiTestFileTransfer
+      })()`
+    )
+    const droppedVideoBadge = page
+      .locator('.composer-attachments .attachment-badge.video')
+      .filter({ hasText: 'dropped.mp4' })
+    await expect(droppedVideoBadge).toBeVisible()
+    await droppedVideoBadge.getByTitle('移除附件').click()
+    await expect(droppedVideoBadge).toHaveCount(0)
+
     const textarea = page.getByPlaceholder('给 HuiAgent 发消息…')
     await textarea.fill('@REA')
     const readmeMention = page
@@ -1006,9 +2106,33 @@ test('composer supports files, mentions, goal, plan, slash tools, export and fee
     await toolDialog.getByRole('button', { name: '执行工具' }).click()
     await page.locator('.activity-summary').last().click()
     await page.locator('.activity-item-head').last().click()
-    await page.getByText('执行结果', { exact: true }).click()
+    await page.getByText('执行结果', { exact: true }).last().click()
     await expect(page.getByText('hello from notes', { exact: false })).toBeVisible()
     await expect(page.locator('.send-button.stop')).toHaveCount(0)
+
+    await textarea.fill('/ask_user_question')
+    const questionTool = page
+      .locator('.slash-item')
+      .filter({ hasText: '询问用户' })
+    await expect(questionTool).toBeVisible()
+    await questionTool.click()
+    const questionDialog = page.getByRole('dialog', { name: '询问用户' })
+    await questionDialog
+      .locator('.tool-field')
+      .filter({ hasText: 'question' })
+      .locator('input')
+      .fill('接下来优先完善哪个方向？')
+    await questionDialog.getByRole('button', { name: '执行工具' }).click()
+    await expect(page.getByLabel('等待用户回答')).toBeVisible()
+    await page
+      .getByPlaceholder('输入回答…（Ctrl+Enter 提交）')
+      .fill('继续完善工具链')
+    await page.getByRole('button', { name: '提交回答' }).click()
+    await expect(page.getByLabel('等待用户回答')).toHaveCount(0)
+    await page.locator('.activity-summary').last().click()
+    await page.locator('.activity-item-head').last().click()
+    await page.getByText('执行结果', { exact: true }).last().click()
+    await expect(page.getByText('用户回答：继续完善工具链')).toBeVisible()
 
     await electronApp.evaluate(
       ({ dialog }, destination) => {
@@ -1033,6 +2157,230 @@ test('composer supports files, mentions, goal, plan, slash tools, export and fee
     await feedbackDialog.getByRole('button', { name: '保存反馈' }).click()
     await expect(page.getByText('反馈已保存到本地')).toBeVisible()
     expect(await readdir(join(dataDir, 'feedback'))).toHaveLength(1)
+  } finally {
+    await electronApp.close()
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()))
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('shows scroll-to-bottom control after scrolling up and returns to the latest message', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-scroll-e2e-'))
+  const electronApp = await electron.launch({
+    args: ['.'],
+    env: {
+      ...process.env,
+      HUIAGENT_DATA_DIR: dataDir,
+      ELECTRON_DISABLE_SECURITY_WARNINGS: 'true'
+    }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await expect(page.getByText('你好，我是 HuiAgent')).toBeVisible()
+
+    const feed = page.locator('.message-feed')
+    await feed.evaluate((element) => {
+      const spacer = element.ownerDocument.createElement('div')
+      spacer.style.height = '1800px'
+      element.append(spacer)
+      element.scrollTop = 0
+      element.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+
+    const button = page.getByRole('button', { name: '回到底部' })
+    await expect(button).toBeVisible()
+
+    const buttonBox = await button.boundingBox()
+    const composerBox = await page.locator('.composer').boundingBox()
+    expect(buttonBox).not.toBeNull()
+    expect(composerBox).not.toBeNull()
+    expect(buttonBox!.y + buttonBox!.height).toBeLessThanOrEqual(composerBox!.y)
+    expect(composerBox!.y - (buttonBox!.y + buttonBox!.height)).toBeLessThanOrEqual(
+      20
+    )
+
+    await button.click()
+    await expect
+      .poll(() =>
+        feed.evaluate(
+          (element) =>
+            element.scrollHeight - element.scrollTop - element.clientHeight
+        )
+      )
+      .toBeLessThan(3)
+    await expect(button).toHaveCount(0)
+  } finally {
+    await electronApp.close()
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('supports session rename, pin, unread and archive restore from the context menu', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-session-menu-e2e-'))
+  const electronApp = await electron.launch({
+    args: ['.'],
+    env: {
+      ...process.env,
+      HUIAGENT_DATA_DIR: dataDir,
+      ELECTRON_DISABLE_SECURITY_WARNINGS: 'true'
+    }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await expect(page.getByText('你好，我是 HuiAgent')).toBeVisible()
+    const session = page.locator('.session-item').first()
+    await expect(session).toBeVisible()
+
+    await session.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: '重命名' }).click()
+    const renameInput = page.getByLabel('重命名会话')
+    await renameInput.fill('重命名后的对话')
+    await renameInput.press('Enter')
+    await expect(page.locator('.session-item')).toContainText('重命名后的对话')
+
+    await page
+      .locator('.session-item')
+      .filter({ hasText: '重命名后的对话' })
+      .click({ button: 'right' })
+    await page.getByRole('menuitem', { name: '置顶', exact: true }).click()
+    await expect(
+      page.locator('.pinned-group .session-item')
+    ).toContainText('重命名后的对话')
+
+    const pinned = page
+      .locator('.pinned-group .session-item')
+      .filter({ hasText: '重命名后的对话' })
+    await pinned.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: '标记为未读' }).click()
+    await expect(pinned.locator('.session-unread-dot')).toBeVisible()
+    await pinned.locator('.session-main').click()
+    await expect(pinned.locator('.session-unread-dot')).toHaveCount(0)
+
+    await pinned.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: '归档' }).click()
+    await expect(page.locator('.session-item')).toHaveCount(0)
+    await expect(page.getByText(/会话已归档/)).toBeVisible()
+
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '归档', exact: true }).click()
+    const archived = page
+      .locator('.archive-card')
+      .filter({ hasText: '重命名后的对话' })
+    await expect(archived).toBeVisible()
+    await archived.getByRole('button', { name: '恢复' }).click()
+    await expect(archived).toHaveCount(0)
+    await page.getByTitle('关闭').click()
+    await expect(
+      page.locator('.pinned-group .session-item')
+    ).toContainText('重命名后的对话')
+  } finally {
+    await electronApp.close()
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('branches from a completed assistant reply and from the full session', async () => {
+  const mock = await startBranchMockModel()
+  const dataDir = await mkdtemp(join(tmpdir(), 'huiagent-branch-e2e-'))
+  const electronApp = await electron.launch({
+    args: ['.'],
+    env: {
+      ...process.env,
+      HUIAGENT_DATA_DIR: dataDir,
+      ELECTRON_DISABLE_SECURITY_WARNINGS: 'true'
+    }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await expect(page.getByText('你好，我是 HuiAgent')).toBeVisible()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '添加配置' }).click()
+    await page.getByLabel('配置名称').fill('Branch Mock')
+    await page.getByLabel('模型名称').fill('mock-model')
+    await page.getByLabel('Base URL').fill(mock.baseUrl)
+    await page.getByLabel('API Key').fill('sk-test')
+    await page.getByRole('button', { name: '保存配置' }).click()
+    await expect(page.getByText('模型配置已保存')).toBeVisible()
+    await page.getByTitle('关闭').click()
+
+    const textarea = page.getByPlaceholder('给 HuiAgent 发消息…')
+    await textarea.fill('第一问')
+    await page.getByTitle('发送').click()
+    await expect(page.getByText('回复：第一问')).toBeVisible()
+    await expect(
+      page.locator('.session-item.active .session-run-state')
+    ).toContainText('已完成')
+
+    await textarea.fill('第二问')
+    await page.getByTitle('发送').click()
+    await expect(page.getByText('回复：第二问')).toBeVisible()
+    await expect(
+      page.locator('.session-item.active .session-run-state')
+    ).toContainText('已完成')
+
+    const branchButtons = page.getByRole('button', {
+      name: '在新对话中分支'
+    })
+    await expect(branchButtons).toHaveCount(2)
+    await branchButtons.first().click()
+    await expect(page.locator('.session-item')).toHaveCount(2)
+
+    const firstBranch = await page.evaluate(async () => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            sessions: {
+              list(): Promise<Array<{ id: string; title: string }>>
+              messages(id: string): Promise<Array<{ content: string }>>
+            }
+          }
+        }
+      ).hui
+      const sessions = await hui.sessions.list()
+      const branch = sessions.find((session) => session.title.endsWith('· 分支'))
+      if (!branch) return null
+      return {
+        title: branch.title,
+        contents: (await hui.sessions.messages(branch.id)).map(
+          (message) => message.content
+        )
+      }
+    })
+    expect(firstBranch?.contents).toEqual(['第一问', '回复：第一问'])
+
+    const source = page
+      .locator('.folder-sessions .session-item')
+      .filter({ hasText: '第一问' })
+      .filter({ hasNotText: '分支' })
+      .first()
+    await source.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: '分支到新对话' }).click()
+    await expect(page.locator('.session-item')).toHaveCount(3)
+
+    const branchCounts = await page.evaluate(async () => {
+      const hui = (
+        globalThis as unknown as {
+          hui: {
+            sessions: {
+              list(): Promise<Array<{ id: string; title: string }>>
+              messages(id: string): Promise<unknown[]>
+            }
+          }
+        }
+      ).hui
+      const branches = (await hui.sessions.list()).filter((session) =>
+        session.title.endsWith('· 分支')
+      )
+      return Promise.all(
+        branches.map(
+          async (session) => (await hui.sessions.messages(session.id)).length
+        )
+      )
+    })
+    expect(branchCounts.sort((left, right) => left - right)).toEqual([2, 4])
   } finally {
     await electronApp.close()
     await new Promise<void>((resolve) => mock.server.close(() => resolve()))

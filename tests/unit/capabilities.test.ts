@@ -2,11 +2,19 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import sharp from 'sharp'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { HuiAgentPaths } from '../../src/main/app-paths'
 import { CapabilityManager } from '../../src/main/capabilities/capability-manager'
-import { BrowserManager } from '../../src/main/browser/browser-manager'
+import {
+  assertBrowserNetworkUrl,
+  BrowserManager
+} from '../../src/main/browser/browser-manager'
+import {
+  BridgeClient,
+  MAX_BRIDGE_RESPONSE_BYTES
+} from '../../src/main/computer/bridge-client'
 import { HuiDatabase } from '../../src/main/db/database'
 import { GitManager } from '../../src/main/git/git-manager'
 import { ImageManager } from '../../src/main/images/image-manager'
@@ -15,6 +23,8 @@ import { OfficeManager } from '../../src/main/office/office-manager'
 import { MemorySecretStore } from '../../src/main/security/secret-store'
 import { TerminalManager } from '../../src/main/terminal/terminal-manager'
 import { runProcess } from '../../src/main/runtime/process'
+import { getLocalTools } from '../../src/main/tools/local-tools'
+import { fetchNetworkResource } from '../../src/main/web/safe-fetch'
 import { assertNetworkUrl } from '../../src/main/web/url-policy'
 import { WebService } from '../../src/main/web/web-service'
 
@@ -59,7 +69,18 @@ afterEach(async () => {
   while (terminals.length > 0) await terminals.pop()?.closeAll()
   while (lspManagers.length > 0) await lspManagers.pop()?.closeAll()
   while (temporary.length > 0) {
-    await rm(temporary.pop()!, { recursive: true, force: true })
+    const path = temporary.pop()!
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rm(path, { recursive: true, force: true })
+        break
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EBUSY' || attempt >= 5) {
+          throw error
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200))
+      }
+    }
   }
 })
 
@@ -102,6 +123,45 @@ describe('network policy and settings', () => {
     await expect(assertNetworkUrl('http://127.0.0.1:8080', true)).resolves.toBeInstanceOf(
       URL
     )
+  })
+
+  it('blocks IPv4-mapped IPv6 and special-use IPv4 ranges', async () => {
+    await expect(
+      assertNetworkUrl('http://[::ffff:127.0.0.1]/', false)
+    ).rejects.toThrow('私有')
+    await expect(
+      assertNetworkUrl('http://[::ffff:7f00:1]/', false)
+    ).rejects.toThrow('私有')
+    await expect(
+      assertNetworkUrl('http://[::ffff:10.0.0.1]/', false)
+    ).rejects.toThrow('私有')
+    await expect(
+      assertNetworkUrl('http://100.64.0.1/', false)
+    ).rejects.toThrow('私有')
+    await expect(
+      assertNetworkUrl('http://[::ffff:8.8.8.8]/', false)
+    ).resolves.toBeInstanceOf(URL)
+  })
+
+  it('stops reading a response as soon as the byte limit is exceeded', async () => {
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/octet-stream' })
+      response.end(Buffer.alloc(64 * 1024, 1))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('server failed')
+    try {
+      await expect(
+        fetchNetworkResource(`http://127.0.0.1:${address.port}/`, {
+          allowPrivateNetwork: true,
+          maxBytes: 1024,
+          timeoutMs: 5_000
+        })
+      ).rejects.toThrow('上限')
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 
   it('saves encrypted search credentials without exposing plaintext', () => {
@@ -155,9 +215,55 @@ describe('network policy and settings', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
+
+  it('decodes gzip responses and non-UTF-8 charsets', async () => {
+    const chinese = Buffer.from([0xd6, 0xd0])
+    const html = Buffer.concat([
+      Buffer.from('<html><head><title>'),
+      chinese,
+      Buffer.from('</title></head><body><main>'),
+      chinese,
+      Buffer.from('</main></body></html>')
+    ])
+    const server = createServer((_request, response) => {
+      response.writeHead(200, {
+        'content-type': 'text/html; charset=gbk',
+        'content-encoding': 'gzip'
+      })
+      response.end(gzipSync(html))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('server failed')
+    const web = new WebService(database(), new MemorySecretStore())
+    web.saveSettings({
+      provider: 'duckduckgo',
+      searxngUrl: '',
+      allowPrivateNetwork: true
+    })
+    try {
+      const page = await web.fetchPage(`http://127.0.0.1:${address.port}/`)
+      expect(page.title).toBe('中')
+      expect(page.text).toContain('中')
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
 })
 
 describe('browser integration', () => {
+  it('applies the network policy to HTTP, WebSocket and private targets', async () => {
+    await expect(
+      assertBrowserNetworkUrl('http://127.0.0.1:8080/', false)
+    ).rejects.toThrow('私有')
+    await expect(
+      assertBrowserNetworkUrl('ws://[::ffff:127.0.0.1]:8080/socket', false)
+    ).rejects.toThrow('私有')
+    await expect(
+      assertBrowserNetworkUrl('wss://8.8.8.8/socket', false)
+    ).resolves.toBeUndefined()
+  })
+
   it('navigates an isolated Edge session and interacts through snapshot refs', async () => {
     const server = createServer((_request, response) => {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
@@ -206,6 +312,33 @@ describe('browser integration', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   }, 45_000)
+})
+
+describe('desktop bridge client limits', () => {
+  it('rejects oversized bridge responses before reading the body', async () => {
+    const server = createServer((_request, response) => {
+      response.writeHead(200, {
+        'content-type': 'application/json',
+        'content-length': String(MAX_BRIDGE_RESPONSE_BYTES + 1)
+      })
+      response.end('{}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('server failed')
+    try {
+      const client = new BridgeClient()
+      await expect(
+        client.frame({
+          target: 'agent',
+          baseUrl: `http://127.0.0.1:${address.port}`,
+          token: 'test-token'
+        })
+      ).rejects.toThrow('32 MiB')
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
 })
 
 describe('image and office tools', () => {
@@ -313,6 +446,45 @@ describe('image and office tools', () => {
       'Office 运行时尚未安装'
     )
   })
+
+  it('rejects a provider image URL that targets a private address', async () => {
+    let port = 0
+    const server = createServer((request, response) => {
+      if (request.method === 'POST') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            data: [{ url: `http://127.0.0.1:${port}/image` }]
+          })
+        )
+        return
+      }
+      response.writeHead(200, { 'content-type': 'image/png' })
+      response.end(Buffer.alloc(16, 1))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('server failed')
+    port = address.port
+    const root = await tempDir('huiagent-image-url-')
+    const db = database()
+    const manager = new ImageManager(db, new MemorySecretStore(), join(root, 'images'))
+    manager.saveSettings({
+      baseUrl: `http://127.0.0.1:${address.port}`,
+      model: 'test-image',
+      defaultSize: '1024x1024',
+      apiKey: 'test-key'
+    })
+    try {
+      const tool = manager
+        .getTools(null, 'full')
+        .find((item) => item.name === 'generate_image')
+      if (!tool) throw new Error('generate_image unavailable')
+      await expect(tool.execute({ prompt: 'test' })).rejects.toThrow('私有')
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
 })
 
 describe('LSP integration', () => {
@@ -343,7 +515,7 @@ describe('terminal jobs', () => {
     const manager = new TerminalManager(join(root, 'Terminal'))
     terminals.push(manager)
     await manager.initialize()
-    const tools = manager.getTools(workspace, 'ask')
+    const tools = manager.getTools(workspace, 'ask', 'session-a')
     const start = tools.find((item) => item.name === 'job_start')
     const output = tools.find((item) => item.name === 'job_output')
     const stop = tools.find((item) => item.name === 'job_stop')
@@ -362,6 +534,114 @@ describe('terminal jobs', () => {
     ) as { output: string }
     expect(read.output).toContain('huiagent-job-ok')
     await stop.execute({ id: started.id })
+  })
+
+  it('keeps terminals and jobs scoped to their owning session', async () => {
+    const root = await tempDir('huiagent-terminal-')
+    const workspace = join(root, 'workspace')
+    await mkdir(workspace, { recursive: true })
+    const manager = new TerminalManager(join(root, 'Terminal'))
+    terminals.push(manager)
+    await manager.initialize()
+    const toolsA = manager.getTools(workspace, 'ask', 'session-a')
+    const toolsB = manager.getTools(workspace, 'ask', 'session-b')
+    const start = toolsA.find((item) => item.name === 'job_start')
+    const listB = toolsB.find((item) => item.name === 'terminal_list')
+    const outputB = toolsB.find((item) => item.name === 'job_output')
+    const stopB = toolsB.find((item) => item.name === 'job_stop')
+    const stopA = toolsA.find((item) => item.name === 'job_stop')
+    if (!start || !listB || !outputB || !stopB || !stopA) {
+      throw new Error('terminal tools unavailable')
+    }
+
+    const started = JSON.parse(
+      String(
+        await start.execute({
+          command: process.execPath,
+          args: ['-e', 'setTimeout(() => {}, 5000)']
+        })
+      )
+    ) as { id: string }
+
+    expect(JSON.parse(String(await listB.execute({})))).toEqual([])
+    await expect(outputB.execute({ id: started.id })).rejects.toThrow(
+      /不属于当前会话/
+    )
+    await expect(stopB.execute({ id: started.id })).rejects.toThrow(
+      /不属于当前会话/
+    )
+    await stopA.execute({ id: started.id })
+    await new Promise((resolve) => setTimeout(resolve, 300))
+  })
+
+  it('cancels a blocking terminal read when the run is aborted', async () => {
+    const root = await tempDir('huiagent-terminal-abort-')
+    const workspace = join(root, 'workspace')
+    await mkdir(workspace, { recursive: true })
+    const manager = new TerminalManager(join(root, 'Terminal'))
+    terminals.push(manager)
+    await manager.initialize()
+    const tools = manager.getTools(workspace, 'ask', 'session-a')
+    const start = tools.find((item) => item.name === 'job_start')
+    const output = tools.find((item) => item.name === 'job_output')
+    const stop = tools.find((item) => item.name === 'job_stop')
+    if (!start || !output || !stop) throw new Error('terminal tools unavailable')
+    const started = JSON.parse(
+      String(
+        await start.execute({
+          command: process.execPath,
+          args: ['-e', 'setTimeout(() => {}, 10000)']
+        })
+      )
+    ) as { id: string }
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 100)
+      const before = Date.now()
+      await expect(
+        output.execute(
+          { id: started.id, waitMs: 5_000 },
+          { signal: controller.signal }
+        )
+      ).rejects.toMatchObject({ name: 'AbortError' })
+      clearTimeout(timer)
+      expect(Date.now() - before).toBeLessThan(2_000)
+    } finally {
+      await stop.execute({ id: started.id })
+    }
+  })
+})
+
+describe('process cancellation', () => {
+  it('kills a process tree when its abort signal fires', async () => {
+    const controller = new AbortController()
+    const started = Date.now()
+    const pending = runProcess(
+      process.execPath,
+      ['-e', 'setTimeout(() => {}, 10000)'],
+      { signal: controller.signal }
+    )
+    setTimeout(() => controller.abort(), 100)
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(Date.now() - started).toBeLessThan(5_000)
+  })
+
+  it('cancels run_command through the tool execution signal', async () => {
+    const workspace = await tempDir('huiagent-cancel-')
+    const tool = getLocalTools(workspace, 'ask').find(
+      (item) => item.name === 'run_command'
+    )
+    if (!tool) throw new Error('run_command unavailable')
+    const controller = new AbortController()
+    const started = Date.now()
+    const pending = tool.execute(
+      { command: 'Start-Sleep -Seconds 10' },
+      { signal: controller.signal, approved: true }
+    )
+    setTimeout(() => controller.abort(), 500)
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(Date.now() - started).toBeLessThan(8_000)
+    await new Promise((resolve) => setTimeout(resolve, 300))
   })
 })
 

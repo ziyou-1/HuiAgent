@@ -40,6 +40,11 @@ import { TerminalManager } from './terminal/terminal-manager'
 import { WebService } from './web/web-service'
 import { VideoRuntime } from './video/video-runtime'
 import type { VideoJobNotification } from './video/video-job-watcher'
+import {
+  handleVideoProtocol,
+  registerVideoProtocolScheme
+} from './video/video-protocol'
+import { TrendlumeRuntime } from './trendlume/trendlume-runtime'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -53,11 +58,13 @@ let browser: BrowserManager | null = null
 let terminal: TerminalManager | null = null
 let lsp: LspManager | null = null
 let videoRuntime: VideoRuntime | null = null
+let trendlumeRuntime: TrendlumeRuntime | null = null
 let pendingVideoSessionId: string | null = null
 let quitting = false
 
 app.setName('HuiAgent')
 app.setAppUserModelId('com.huiagent.desktop')
+registerVideoProtocolScheme()
 const appPaths = resolveHuiAgentPaths(process.env)
 const legacyDataDir = join(app.getPath('appData'), 'HuiAgent')
 let startupPathError = ''
@@ -201,6 +208,79 @@ function showVideoNotification(notification: VideoJobNotification): void {
   item.show()
 }
 
+async function prepareBuiltInAgents(
+  profiles: AgentProfileService
+): Promise<void> {
+  const builtIns: Array<[string, () => unknown]> = [
+    ['CutAgent', () => profiles.ensureCutAgent()],
+    ['VideoCreatorAgent', () => profiles.ensureVideoCreatorAgent()]
+  ]
+  for (const [name, ensure] of builtIns) {
+    try {
+      ensure()
+      console.log(`[HuiAgent startup] ${name} is ready`)
+    } catch (error) {
+      console.warn(
+        `[HuiAgent startup] ${name} preparation failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      )
+    }
+  }
+}
+
+async function prepareAgentServices(options: {
+  profiles: AgentProfileService
+  mcp: McpManager
+  plugins: PluginManager
+  video: VideoRuntime
+  trendlume: TrendlumeRuntime
+}): Promise<void> {
+  const tasks: Array<[string, () => Promise<unknown>]> = [
+    ['MCP servers', () => options.mcp.connectEnabled()],
+    ['Plugins', () => options.plugins.loadEnabled()],
+    ['Autovideo service', () => options.video.manager.ensureStarted()],
+    [
+      'Trendlume backend and frontend',
+      () => options.trendlume.ensureServices({ waitForFrontend: true })
+    ]
+  ]
+  await Promise.all(
+    tasks.map(async ([name, run]) => {
+      try {
+        await run()
+        console.log(`[HuiAgent startup] ${name} is ready`)
+      } catch (error) {
+        console.warn(
+          `[HuiAgent startup] ${name} preparation failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`
+        )
+      }
+    })
+  )
+  const report = options.profiles.prepareAll(options.mcp.listServers())
+  for (const warning of report.setupWarnings) {
+    console.warn(`[HuiAgent startup] Agent setup warning: ${warning}`)
+  }
+  for (const agent of report.agents) {
+    if (!agent.enabled) {
+      console.log(`[HuiAgent startup] Agent ${agent.name} is disabled`)
+      continue
+    }
+    if (agent.ready) {
+      console.log(`[HuiAgent startup] Agent ${agent.name} is ready`)
+      continue
+    }
+    const details = [...agent.errors, ...agent.warnings].join('；')
+    console.warn(
+      `[HuiAgent startup] Agent ${agent.name} is not fully ready${
+        details ? `: ${details}` : ''
+      }`
+    )
+  }
+}
+
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
@@ -266,6 +346,7 @@ if (!gotLock) {
     }
 
     db = new HuiDatabase(join(appPaths.data, 'huiagent.db'))
+    handleVideoProtocol(db)
     const providers = new ProviderService(db, secretStore)
     const memory = new MemoryService(db)
     mcp = new McpManager(db, secretStore)
@@ -303,6 +384,7 @@ if (!gotLock) {
     const emitChat = createChatEmitter()
     videoRuntime = new VideoRuntime({
       db,
+      attachments,
       secrets: secretStore,
       dataDir: appPaths.data,
       artifactsDir: appPaths.artifacts,
@@ -311,11 +393,20 @@ if (!gotLock) {
       defaultProjectRoot: 'D:\\Projects\\Autovideo'
     })
     await videoRuntime.initialize()
+    const trendlume = new TrendlumeRuntime({
+      db,
+      artifactsDir: appPaths.artifacts,
+      dataDir: appPaths.data
+    })
+    trendlumeRuntime = trendlume
+    await trendlume.initialize()
     const agentProfiles = new AgentProfileService(
       db,
       providers,
-      videoRuntime.fallbackWorkspace
+      videoRuntime.fallbackWorkspace,
+      () => trendlume.getSettings().outputWorkspace
     )
+    await prepareBuiltInAgents(agentProfiles)
     agent = new AgentRuntime(
       db,
       providers,
@@ -334,8 +425,10 @@ if (!gotLock) {
       terminal,
       git,
       videoRuntime,
+      trendlume,
       emitChat
     )
+    computer.setSessionActiveGuard((sessionId) => agent?.isSessionActive(sessionId) ?? false)
     computer.subscribe((status) => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send('computer:status', status)
@@ -360,6 +453,7 @@ if (!gotLock) {
       agent,
       computer,
       video: videoRuntime,
+      trendlume,
       getWindow: () => mainWindow,
       getDataDir: () => appPaths.data,
       getAppRoot: () => appPaths.root,
@@ -374,8 +468,19 @@ if (!gotLock) {
     await terminal.initialize()
     createWindow()
     createTray()
-    void mcp.connectEnabled()
-    void plugins.loadEnabled()
+    void prepareAgentServices({
+      profiles: agentProfiles,
+      mcp: mcp!,
+      plugins: plugins!,
+      video: videoRuntime!,
+      trendlume
+    }).catch((error) => {
+      console.warn(
+        `[HuiAgent startup] Agent preparation failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      )
+    })
     const registered = globalShortcut.register('CommandOrControl+Alt+Shift+H', () => {
       agent?.stopAll()
       void computer?.emergencyStop()
@@ -411,6 +516,7 @@ app.on('before-quit', (event) => {
     await plugins?.closeAll().catch(() => undefined)
     await mcp?.closeAll().catch(() => undefined)
     await videoRuntime?.close().catch(() => undefined)
+    trendlumeRuntime?.dispose()
     db?.close()
     app.quit()
   })()

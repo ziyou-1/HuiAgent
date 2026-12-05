@@ -8,7 +8,11 @@ import type {
 import type { HuiDatabase } from '../db/database'
 import type { SecretStore } from '../security/secret-store'
 import type { ToolSpec } from '../tools/types'
-import { assertNetworkUrl } from './url-policy'
+import {
+  fetchNetworkResource,
+  readFetchBodyLimited,
+  type NetworkResponse
+} from './safe-fetch'
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 const REQUEST_TIMEOUT_MS = 25_000
@@ -33,6 +37,23 @@ function htmlToText(html: string): string {
   $('script,style,noscript,svg,canvas,iframe').remove()
   const text = $('body').text() || $.root().text()
   return text.replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+function decodeResponseText(buffer: Buffer, contentType: string): string {
+  const headerCharset = /charset\s*=\s*["']?([^;"'\s]+)/i.exec(
+    contentType
+  )?.[1]
+  const metaCharset = headerCharset
+    ? undefined
+    : /<meta[^>]+charset\s*=\s*["']?([^"'\s/>;]+)/i.exec(
+        buffer.subarray(0, 8_192).toString('latin1')
+      )?.[1]
+  const charset = headerCharset || metaCharset || 'utf-8'
+  try {
+    return new TextDecoder(charset, { fatal: false }).decode(buffer)
+  } catch {
+    return buffer.toString('utf8')
+  }
 }
 
 function decodeDuckDuckGoUrl(raw: string): string {
@@ -106,25 +127,27 @@ export class WebService {
   async search(
     query: string,
     maxResults = 8,
-    provider?: WebSearchProvider
+    provider?: WebSearchProvider,
+    signal?: AbortSignal
   ): Promise<WebSearchResult[]> {
     const selected = provider ?? this.getSettings().provider
     const count = Math.max(1, Math.min(10, maxResults))
-    if (selected === 'duckduckgo') return this.searchDuckDuckGo(query, count)
-    if (selected === 'searxng') return this.searchSearxng(query, count)
-    if (selected === 'brave') return this.searchBrave(query, count)
-    return this.searchTavily(query, count)
+    if (selected === 'duckduckgo') {
+      return this.searchDuckDuckGo(query, count, signal)
+    }
+    if (selected === 'searxng') return this.searchSearxng(query, count, signal)
+    if (selected === 'brave') return this.searchBrave(query, count, signal)
+    return this.searchTavily(query, count, signal)
   }
 
   async fetchPage(
     rawUrl: string,
-    maxChars = 20_000
+    maxChars = 20_000,
+    signal?: AbortSignal
   ): Promise<{ url: string; title: string; text: string; contentType: string }> {
-    const response = await this.safeFetch(rawUrl)
-    const contentType = response.headers.get('content-type') ?? 'application/octet-stream'
-    const buffer = Buffer.from(await response.arrayBuffer())
-    if (buffer.byteLength > MAX_RESPONSE_BYTES) throw new Error('网页超过 2 MiB，已拒绝')
-    const raw = buffer.toString('utf8')
+    const response = await this.safeFetch(rawUrl, signal)
+    const contentType = response.contentType || 'application/octet-stream'
+    const raw = decodeResponseText(response.body, contentType)
     const isHtml = contentType.includes('html') || /<html[\s>]/i.test(raw)
     const title = isHtml ? cheerio.load(raw)('title').text().trim() : ''
     const text = (isHtml ? htmlToText(raw) : raw).slice(
@@ -161,11 +184,16 @@ export class WebService {
         },
         describeInput: (input) =>
           `搜索：${stringInput(objectInput(input), 'query').slice(0, 240)}`,
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = objectInput(input)
           const query = stringInput(value, 'query').trim()
           if (!query) throw new Error('缺少搜索关键词')
-          const results = await this.search(query, Number(value.maxResults ?? 8))
+          const results = await this.search(
+            query,
+            Number(value.maxResults ?? 8),
+            undefined,
+            context?.signal
+          )
           return JSON.stringify(
             {
               provider: this.getSettings().provider,
@@ -202,11 +230,15 @@ export class WebService {
         },
         describeInput: (input) =>
           `抓取：${stringInput(objectInput(input), 'url').slice(0, 300)}`,
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = objectInput(input)
           const url = stringInput(value, 'url').trim()
           if (!url) throw new Error('缺少 URL')
-          const page = await this.fetchPage(url, Number(value.maxChars ?? 20_000))
+          const page = await this.fetchPage(
+            url,
+            Number(value.maxChars ?? 20_000),
+            context?.signal
+          )
           return [
             `URL: ${page.url}`,
             page.title ? `标题: ${page.title}` : '',
@@ -221,39 +253,35 @@ export class WebService {
     ]
   }
 
-  private async safeFetch(rawUrl: string): Promise<Response> {
-    let current = rawUrl
-    const allowPrivate = this.getSettings().allowPrivateNetwork
-    for (let redirect = 0; redirect <= 5; redirect += 1) {
-      const url = await assertNetworkUrl(current, allowPrivate)
-      const response = await fetch(url, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        headers: {
-          'user-agent': 'HuiAgent/0.1.0 (+https://github.com/ziyou-1/HuiAgent)'
-        }
-      })
-      if ([301, 302, 303, 307, 308].includes(response.status)) {
-        const location = response.headers.get('location')
-        if (!location) throw new Error('服务器返回重定向但没有 Location')
-        current = new URL(location, url).toString()
-        continue
-      }
-      if (!response.ok) {
-        throw new Error(`网页请求失败：HTTP ${response.status}`)
-      }
-      return response
+  private async safeFetch(
+    rawUrl: string,
+    signal?: AbortSignal
+  ): Promise<NetworkResponse> {
+    const response = await fetchNetworkResource(rawUrl, {
+      allowPrivateNetwork: this.getSettings().allowPrivateNetwork,
+      maxBytes: MAX_RESPONSE_BYTES,
+      timeoutMs: REQUEST_TIMEOUT_MS,
+      maxRedirects: 5,
+      tooLargeMessage: '网页超过 2 MiB，已拒绝',
+      headers: {
+        'user-agent': 'HuiAgent/0.1.0 (+https://github.com/ziyou-1/HuiAgent)'
+      },
+      signal
+    })
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`网页请求失败：HTTP ${response.status}`)
     }
-    throw new Error('网页重定向次数超过 5 次')
+    return response
   }
 
   private async searchDuckDuckGo(
     query: string,
-    count: number
+    count: number,
+    signal?: AbortSignal
   ): Promise<WebSearchResult[]> {
     const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`
-    const response = await this.safeFetch(url)
-    const html = await response.text()
+    const response = await this.safeFetch(url, signal)
+    const html = decodeResponseText(response.body, response.contentType)
     const $ = cheerio.load(html)
     const results: WebSearchResult[] = []
     $('.result').each((_index, element) => {
@@ -273,14 +301,20 @@ export class WebService {
 
   private async searchSearxng(
     query: string,
-    count: number
+    count: number,
+    signal?: AbortSignal
   ): Promise<WebSearchResult[]> {
     const base = this.getSettings().searxngUrl.replace(/\/+$/, '')
     if (!base) throw new Error('请先配置 SearXNG 地址')
     const response = await this.safeFetch(
-      `${base}/search?format=json&q=${encodeURIComponent(query)}`
+      `${base}/search?format=json&q=${encodeURIComponent(query)}`,
+      signal
     )
-    const payload = (await response.json()) as { results?: Array<Record<string, unknown>> }
+    const payload = JSON.parse(
+      decodeResponseText(response.body, response.contentType)
+    ) as {
+      results?: Array<Record<string, unknown>>
+    }
     return (payload.results ?? []).slice(0, count).map((item) => ({
       title: String(item.title ?? ''),
       url: String(item.url ?? ''),
@@ -290,7 +324,8 @@ export class WebService {
 
   private async searchBrave(
     query: string,
-    count: number
+    count: number,
+    signal?: AbortSignal
   ): Promise<WebSearchResult[]> {
     const key = this.getSecret('web.braveKeyEncrypted')
     if (!key) throw new Error('请先配置 Brave Search API Key')
@@ -301,11 +336,18 @@ export class WebService {
           accept: 'application/json',
           'x-subscription-token': key,
           'user-agent': 'HuiAgent/0.1.0'
-        }
+        },
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+          : AbortSignal.timeout(REQUEST_TIMEOUT_MS)
       }
     )
     if (!response.ok) throw new Error(`Brave 搜索失败：HTTP ${response.status}`)
-    const payload = (await response.json()) as {
+    const payload = JSON.parse(
+      (await readFetchBodyLimited(response, MAX_RESPONSE_BYTES, '搜索响应超过 2 MiB')).toString(
+        'utf8'
+      )
+    ) as {
       web?: { results?: Array<{ title?: string; url?: string; description?: string }> }
     }
     return (payload.web?.results ?? []).slice(0, count).map((item) => ({
@@ -317,7 +359,8 @@ export class WebService {
 
   private async searchTavily(
     query: string,
-    count: number
+    count: number,
+    signal?: AbortSignal
   ): Promise<WebSearchResult[]> {
     const key = this.getSecret('web.tavilyKeyEncrypted')
     if (!key) throw new Error('请先配置 Tavily API Key')
@@ -329,10 +372,17 @@ export class WebService {
         query,
         max_results: count,
         search_depth: 'basic'
-      })
+      }),
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+        : AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     })
     if (!response.ok) throw new Error(`Tavily 搜索失败：HTTP ${response.status}`)
-    const payload = (await response.json()) as {
+    const payload = JSON.parse(
+      (await readFetchBodyLimited(response, MAX_RESPONSE_BYTES, '搜索响应超过 2 MiB')).toString(
+        'utf8'
+      )
+    ) as {
       results?: Array<{ title?: string; url?: string; content?: string }>
     }
     return (payload.results ?? []).slice(0, count).map((item) => ({

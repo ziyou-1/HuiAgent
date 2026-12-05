@@ -1,7 +1,9 @@
 import {
   ArrowLeft,
+  ArrowDown,
   ArrowUp,
   AtSign,
+  BookOpen,
   Bot,
   Check,
   CheckCircle2,
@@ -11,7 +13,9 @@ import {
   Cpu,
   Download,
   FileText,
+  Film,
   FolderOpen,
+  GitBranch,
   Image as ImageIcon,
   LoaderCircle,
   ListTodo,
@@ -19,6 +23,7 @@ import {
   Minimize2,
   Monitor,
   Paperclip,
+  PanelRight,
   Plus,
   RefreshCw,
   Search,
@@ -28,6 +33,7 @@ import {
   SlidersHorizontal,
   Square,
   Target,
+  Upload,
   UserRound,
   Wrench,
   X
@@ -38,27 +44,38 @@ import type {
   AgentToolOption,
   ChatMessage,
   ComputerTarget,
+  CutOutputProfileSettings,
   FileAttachment,
   PermissionMode,
   ProviderProfile,
   Session,
+  SkillInfo,
+  TrendlumeGenerationProfile,
   ToolPart,
   WorkspaceFileMatch
 } from '@shared/contracts'
+import { createDefaultCutOutputProfile } from '@shared/contracts'
 import { errorMessage, truncateMiddle } from '../lib/format'
 import {
   activityPartsForTurn,
   collectPendingApprovals,
+  collectPendingQuestions,
   groupConversationTurns,
+  selectVideoJobCards,
+  shouldExpandVideoJobCard,
+  videoJobKey,
   type ConversationTurn
 } from '@shared/activity'
 import { ApprovalDock } from './ApprovalDock'
 import { DelegationCard, type DelegationViewState } from './DelegationCard'
 import { LinkifiedText } from './LinkifiedText'
 import { Markdown } from './Markdown'
+import { QuestionDock } from './QuestionDock'
 import { SessionStatusBadge } from './SessionStatusBadge'
 import { ToolActivity } from './ToolActivity'
 import { ToolCard } from './ToolCard'
+import { TrendlumeProfileEditor } from './TrendlumeProfileEditor'
+import { VideoProfileEditor } from './VideoProfileEditor'
 
 interface ComputerGrantView {
   runId: string
@@ -91,8 +108,9 @@ interface SlashItem {
   key: string
   label: string
   description: string
-  kind: 'command' | 'tool'
+  kind: 'command' | 'skill' | 'tool'
   command?: string
+  skill?: SkillInfo
   tool?: AgentToolOption
   source: string
   icon: React.ReactNode
@@ -150,22 +168,53 @@ function detectToken(value: string, cursor: number): TokenMatch | null {
   return null
 }
 
-function clipboardImageEntries(
-  clipboard: DataTransfer
-): Array<{ file: File; mimeType: string }> {
-  const entries: Array<{ file: File; mimeType: string }> = []
-  for (const item of Array.from(clipboard.items)) {
-    if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
-    const file = item.getAsFile()
-    if (file) entries.push({ file, mimeType: item.type || file.type })
-  }
-  if (entries.length > 0) return entries
+interface ClipboardFileEntry {
+  file: File
+  mimeType: string
+}
 
-  for (const file of Array.from(clipboard.files)) {
-    if (!file.type.startsWith('image/')) continue
-    entries.push({ file, mimeType: file.type })
+function mimeTypeForFile(file: File): string {
+  if (file.type) return file.type
+  const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
+  if (extension === 'png') return 'image/png'
+  if (extension === 'jpg' || extension === 'jpeg') return 'image/jpeg'
+  if (extension === 'webp') return 'image/webp'
+  if (extension === 'mp4' || extension === 'm4v') return 'video/mp4'
+  if (extension === 'mov') return 'video/quicktime'
+  if (extension === 'webm') return 'video/webm'
+  if (extension === 'mkv') return 'video/x-matroska'
+  if (extension === 'avi') return 'video/x-msvideo'
+  return 'application/octet-stream'
+}
+
+function fileEntries(files: File[]): ClipboardFileEntry[] {
+  const seen = new Set<string>()
+  const entries: ClipboardFileEntry[] = []
+  for (const file of files) {
+    const key = `${file.name}:${file.size}:${file.lastModified}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    entries.push({ file, mimeType: mimeTypeForFile(file) })
   }
   return entries
+}
+
+function clipboardFileEntries(clipboard: DataTransfer): ClipboardFileEntry[] {
+  const files: File[] = []
+  for (const item of Array.from(clipboard.items)) {
+    if (item.kind !== 'file') continue
+    const file = item.getAsFile()
+    if (file) files.push(file)
+  }
+  files.push(...Array.from(clipboard.files))
+  return fileEntries(files)
+}
+
+function attachmentKindLabel(kind: FileAttachment['kind']): string {
+  if (kind === 'image') return '图片'
+  if (kind === 'video') return '视频'
+  if (kind === 'document') return '文档'
+  return '文本'
 }
 
 function toolProperties(
@@ -193,6 +242,7 @@ function AttachmentBadge({
   onRemove?: () => void
 }): React.JSX.Element {
   const isImage = attachment.kind === 'image'
+  const isVideo = attachment.kind === 'video'
   const [preview, setPreview] = useState<string | null>(null)
   const [previewFailed, setPreviewFailed] = useState(false)
 
@@ -252,14 +302,17 @@ function AttachmentBadge({
   }
 
   return (
-    <div className="attachment-badge">
+    <div
+      className={`attachment-badge ${attachment.kind}`}
+      aria-label={`${attachmentKindLabel(attachment.kind)}附件：${attachment.name}`}
+    >
       <span className="attachment-badge-icon">
-        <FileText size={14} />
+        {isVideo ? <Film size={14} /> : <FileText size={14} />}
       </span>
       <span className="attachment-badge-copy">
         <strong>{attachment.name}</strong>
         <small>
-          {attachment.kind.toUpperCase()} · {fileSize(attachment.size)}
+          {attachmentKindLabel(attachment.kind)} · {fileSize(attachment.size)}
         </small>
       </span>
       {onRemove && (
@@ -310,16 +363,30 @@ function ConversationTurnView({
   turn,
   activeRunId,
   delegations,
+  canBranch,
+  branching,
+  onBranch,
   onPromote,
   onStopRun
 }: {
   turn: ConversationTurn
   activeRunId: string | null
   delegations: Record<string, DelegationViewState>
+  canBranch: boolean
+  branching: boolean
+  onBranch: (messageId: string) => void
   onPromote: (childSessionId: string) => void
   onStopRun: (runId: string) => void
 }): React.JSX.Element {
   const activityParts = activityPartsForTurn(turn)
+  const videoJobCards = selectVideoJobCards(
+    turn.assistantMessages.flatMap((message) =>
+      message.parts.filter(
+        (part): part is ToolPart =>
+          part.type === 'tool' && Boolean(part.videoJob)
+      )
+    )
+  )
   let activityRendered = false
   const hasAssistantContent = turn.assistantMessages.some(
     (message) => message.parts.length > 0
@@ -339,9 +406,21 @@ function ConversationTurnView({
             <Bot size={17} />
           </div>
           <div className="assistant-body">
-            {turn.assistantMessages.map((message) => (
-              <div className="assistant-message-parts" key={message.id}>
-                {message.parts.map((part, index) => {
+            {turn.assistantMessages.map((message) => {
+              const branchable =
+                canBranch &&
+                message.parts.length > 0 &&
+                message.parts.every(
+                  (part) =>
+                    part.type !== 'tool' ||
+                    (part.status !== 'pending' &&
+                      part.status !== 'running' &&
+                      !part.awaitingApproval &&
+                      !part.awaitingQuestion)
+                )
+              return (
+                <div className="assistant-message-parts" key={message.id}>
+                  {message.parts.map((part, index) => {
                   if (part.type === 'text') {
                     return (
                       <div
@@ -370,11 +449,23 @@ function ConversationTurnView({
                     )
                   }
                   if (part.videoJob) {
+                    const key = videoJobKey(part)
+                    const selection = key
+                      ? videoJobCards.get(key)
+                      : undefined
+                    if (
+                      !selection ||
+                      selection.part.toolCallId !== part.toolCallId
+                    ) {
+                      return null
+                    }
                     return (
                       <ToolCard
                         key={part.toolCallId}
                         part={part}
                         showApprovalActions={false}
+                        defaultOpen={shouldExpandVideoJobCard(selection)}
+                        videoUpdateCount={selection.count}
                       />
                     )
                   }
@@ -386,9 +477,27 @@ function ConversationTurnView({
                       parts={activityParts}
                     />
                   )
-                })}
-              </div>
-            ))}
+                  })}
+                  {branchable && (
+                    <div className="message-actions">
+                      <button
+                        type="button"
+                        className="message-action"
+                        disabled={branching}
+                        onClick={() => onBranch(message.id)}
+                      >
+                        {branching ? (
+                          <LoaderCircle size={13} className="spin" />
+                        ) : (
+                          <GitBranch size={13} />
+                        )}
+                        在新对话中分支
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
             {waitingForReply && (
               <div className="typing-dots" aria-label="正在生成">
                 <span />
@@ -418,8 +527,12 @@ export function ChatView({
   delegations,
   workspacePath,
   activeRunId,
+  branching,
   syncingModels,
   ready,
+  trendlumePreviewOpen,
+  trendlumePreviewAvailable,
+  onToggleTrendlumePreview,
   onOpenSettings,
   onSend,
   onModelChange,
@@ -429,6 +542,8 @@ export function ChatView({
   onCompact,
   onExport,
   onFeedback,
+  onSaveVideoProfile,
+  onSaveTrendlumeProfile,
   onRunTool,
   onOpenLogs,
   onToast,
@@ -438,6 +553,8 @@ export function ChatView({
   onRevokeComputerGrant,
   onStop,
   onApprove,
+  onAnswerQuestion,
+  onBranch,
   onPromote,
   onStopRun
 }: {
@@ -449,8 +566,12 @@ export function ChatView({
   delegations: Record<string, DelegationViewState>
   workspacePath: string | null
   activeRunId: string | null
+  branching: boolean
   syncingModels: boolean
   ready: boolean
+  trendlumePreviewOpen: boolean
+  trendlumePreviewAvailable: boolean
+  onToggleTrendlumePreview: () => void
   onOpenSettings: (tab?: string) => void
   onSend: (text: string, attachmentIds: string[]) => Promise<boolean>
   onModelChange: (model: string) => void
@@ -460,6 +581,14 @@ export function ChatView({
   onCompact: () => Promise<void>
   onExport: () => Promise<void>
   onFeedback: (text: string) => Promise<boolean>
+  onSaveVideoProfile: (
+    sessionId: string,
+    videoProfile: CutOutputProfileSettings
+  ) => Promise<void>
+  onSaveTrendlumeProfile: (
+    sessionId: string,
+    profile: TrendlumeGenerationProfile
+  ) => Promise<void>
   onRunTool: (toolKey: string, input: unknown) => void
   onOpenLogs: () => void
   onToast: (type: 'error' | 'info', text: string) => void
@@ -473,6 +602,12 @@ export function ChatView({
     decision: ApprovalDecision,
     runId: string | null
   ) => void
+  onAnswerQuestion: (
+    part: ToolPart,
+    answer: string,
+    runId: string
+  ) => Promise<void>
+  onBranch: (messageId: string) => void
   onPromote: (childSessionId: string) => void
   onStopRun: (runId: string) => void
 }): React.JSX.Element {
@@ -480,12 +615,14 @@ export function ChatView({
   const [attachments, setAttachments] = useState<FileAttachment[]>([])
   const [sending, setSending] = useState(false)
   const [attachmentBusy, setAttachmentBusy] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
   const [permissionOpen, setPermissionOpen] = useState(false)
   const [plusOpen, setPlusOpen] = useState(false)
   const [plusPanel, setPlusPanel] = useState<'root' | 'permission' | 'model'>(
     'root'
   )
   const [tools, setTools] = useState<AgentToolOption[]>([])
+  const [skills, setSkills] = useState<SkillInfo[]>([])
   const [loadingTools, setLoadingTools] = useState(false)
   const [composerError, setComposerError] = useState('')
   const [fileToken, setFileToken] = useState<TokenMatch | null>(null)
@@ -500,23 +637,39 @@ export function ChatView({
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [feedbackDraft, setFeedbackDraft] = useState('')
   const [feedbackSaving, setFeedbackSaving] = useState(false)
+  const [videoProfileOpen, setVideoProfileOpen] = useState(false)
+  const [videoProfileDraft, setVideoProfileDraft] =
+    useState<CutOutputProfileSettings | null>(null)
+  const [videoProfileSaving, setVideoProfileSaving] = useState(false)
+  const [videoProfileError, setVideoProfileError] = useState('')
+  const [trendlumeProfileOpen, setTrendlumeProfileOpen] = useState(false)
+  const [trendlumeProfileDraft, setTrendlumeProfileDraft] =
+    useState<TrendlumeGenerationProfile | null>(null)
+  const [trendlumeProfileSaving, setTrendlumeProfileSaving] = useState(false)
+  const [trendlumeProfileError, setTrendlumeProfileError] = useState('')
   const [selectedTool, setSelectedTool] = useState<AgentToolOption | null>(null)
   const [toolValues, setToolValues] = useState<
     Record<string, string | boolean>
   >({})
   const [toolRawJson, setToolRawJson] = useState('{}')
   const [toolError, setToolError] = useState('')
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false)
   const feedRef = useRef<HTMLDivElement>(null)
   const stickToBottomRef = useRef(true)
+  const scrollingToBottomRef = useRef(false)
+  const scrollEndTimerRef = useRef<number | null>(null)
   const scrollFrameRef = useRef<number | null>(null)
   const composerRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const dragDepthRef = useRef(0)
 
   const selectedAgent =
     agentProfiles.find((agent) => agent.id === selectedAgentId) ??
     agentProfiles.find((agent) => agent.id === session?.agentProfileId) ??
     null
   const agentName = selectedAgent?.name ?? 'HuiAgent'
+  const isCutAgent = selectedAgent?.name === 'CutAgent'
+  const isVideoCreatorAgent = selectedAgent?.name === 'VideoCreatorAgent'
   const activeWorkspace =
     session?.workspacePath ?? selectedAgent?.workspacePath ?? workspacePath
   const provider =
@@ -549,6 +702,16 @@ export function ChatView({
     () => collectPendingApprovals(messages, activeRunId, delegations),
     [activeRunId, delegations, messages]
   )
+  const pendingQuestions = useMemo(
+    () => collectPendingQuestions(messages, activeRunId, delegations),
+    [activeRunId, delegations, messages]
+  )
+
+  useEffect(() => {
+    setTrendlumeProfileOpen(false)
+    setTrendlumeProfileDraft(null)
+    setTrendlumeProfileError('')
+  }, [session?.id])
 
   const slashItems: SlashItem[] = (() => {
     const query = (slashToken?.query ?? '').trim().toLowerCase()
@@ -583,7 +746,7 @@ export function ChatView({
       {
         key: 'attach',
         label: '添加文件',
-        description: '上传文本、图片、PDF 或 Office 文档',
+        description: '上传文本、图片、视频、PDF 或 Office 文档',
         kind: 'command',
         command: 'attach',
         source: '指令',
@@ -614,6 +777,24 @@ export function ChatView({
         (item.command ?? '').includes(query) ||
         item.description.toLowerCase().includes(query)
     )
+    const skillItems: SlashItem[] = skills
+      .filter(
+        (skill) =>
+          skill.enabled &&
+          skill.status === 'ready' &&
+          (!query ||
+            skill.name.toLowerCase().includes(query) ||
+            skill.description.toLowerCase().includes(query))
+      )
+      .map((skill) => ({
+        key: `skill:${skill.id}`,
+        label: skill.name,
+        description: skill.description,
+        kind: 'skill',
+        skill,
+        source: '技能',
+        icon: <BookOpen size={15} />
+      }))
     const toolItems: SlashItem[] = tools
       .filter(
         (tool) =>
@@ -632,11 +813,17 @@ export function ChatView({
         source: tool.source,
         icon: <Wrench size={15} />
       }))
-    return [...commands, ...toolItems]
+    return [...commands, ...skillItems, ...toolItems]
   })()
 
   useEffect(() => {
     stickToBottomRef.current = true
+    scrollingToBottomRef.current = false
+    if (scrollEndTimerRef.current !== null) {
+      window.clearTimeout(scrollEndTimerRef.current)
+      scrollEndTimerRef.current = null
+    }
+    setShowScrollToBottom(false)
   }, [session?.id])
 
   useEffect(() => {
@@ -662,14 +849,46 @@ export function ChatView({
       if (scrollFrameRef.current !== null) {
         window.cancelAnimationFrame(scrollFrameRef.current)
       }
+      if (scrollEndTimerRef.current !== null) {
+        window.clearTimeout(scrollEndTimerRef.current)
+      }
     }
   }, [])
 
   const handleFeedScroll = (): void => {
     const feed = feedRef.current
     if (!feed) return
-    stickToBottomRef.current =
-      feed.scrollHeight - feed.scrollTop - feed.clientHeight < 96
+    const distance = feed.scrollHeight - feed.scrollTop - feed.clientHeight
+    if (scrollingToBottomRef.current) {
+      if (distance <= 2) scrollingToBottomRef.current = false
+      stickToBottomRef.current = true
+      setShowScrollToBottom(false)
+      return
+    }
+    stickToBottomRef.current = distance < 96
+    setShowScrollToBottom(distance > 180)
+  }
+
+  const scrollFeedToBottom = (): void => {
+    const feed = feedRef.current
+    if (!feed) return
+    scrollingToBottomRef.current = true
+    if (scrollEndTimerRef.current !== null) {
+      window.clearTimeout(scrollEndTimerRef.current)
+    }
+    scrollEndTimerRef.current = window.setTimeout(() => {
+      scrollingToBottomRef.current = false
+      scrollEndTimerRef.current = null
+      const distance = feed.scrollHeight - feed.scrollTop - feed.clientHeight
+      stickToBottomRef.current = distance < 96
+      setShowScrollToBottom(distance > 180)
+    }, 900)
+    stickToBottomRef.current = true
+    setShowScrollToBottom(false)
+    feed.scrollTo({
+      top: feed.scrollHeight,
+      behavior: 'smooth'
+    })
   }
 
   useEffect(() => {
@@ -698,6 +917,23 @@ export function ChatView({
       cancelled = true
     }
   }, [plusOpen, session, onToast, slashToken])
+
+  const slashOpen = slashToken !== null
+  useEffect(() => {
+    if (!slashOpen) return
+    let cancelled = false
+    void window.hui.skills
+      .list()
+      .then((items) => {
+        if (!cancelled) setSkills(items)
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) onToast('error', errorMessage(error))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [slashOpen, onToast])
 
   const fileQuery = fileToken?.query ?? null
   useEffect(() => {
@@ -763,7 +999,7 @@ export function ChatView({
   }
 
   const pickAttachments = async (): Promise<void> => {
-    if (attachmentBusy || attachments.length >= 5) return
+    if (attachmentBusy) return
     setAttachmentBusy(true)
     setComposerError('')
     try {
@@ -786,56 +1022,112 @@ export function ChatView({
   }
 
   const addAttachments = async (picked: FileAttachment[]): Promise<void> => {
-    const room = Math.max(0, 5 - attachments.length)
-    const accepted = picked.slice(0, room)
-    await Promise.all(
-      picked.slice(room).map((attachment) =>
-        window.hui.files.discardStaged(attachment.id).catch(() => undefined)
-      )
-    )
-    if (picked.length > room) {
-      onToast('info', `单条消息最多添加 5 个附件，已忽略 ${picked.length - room} 个`)
-    }
-    setAttachments((current) => [...current, ...accepted])
+    setAttachments((current) => [...current, ...picked])
   }
 
-  const pasteImages = async (
-    event: React.ClipboardEvent<HTMLTextAreaElement>
-  ): Promise<void> => {
-    const entries = clipboardImageEntries(event.clipboardData)
-    if (entries.length === 0) return
-    event.preventDefault()
+  const ingestFiles = async (entries: ClipboardFileEntry[]): Promise<void> => {
     if (attachmentBusy) return
-    if (attachments.length >= 5) {
-      setComposerError('单条消息最多添加 5 个附件')
-      return
-    }
 
     setAttachmentBusy(true)
     setComposerError('')
     const staged: FileAttachment[] = []
+    const errors: string[] = []
     try {
+      const fileApi = window.hui.files
       for (const entry of entries) {
-        const bytes = new Uint8Array(await entry.file.arrayBuffer())
-        staged.push(
-          await window.hui.files.ingestClipboardImage({
-            name: entry.file.name || undefined,
-            mimeType: entry.mimeType || entry.file.type,
-            bytes
-          })
-        )
+        try {
+          const path =
+            typeof fileApi.pathForFile === 'function'
+              ? fileApi.pathForFile(entry.file)
+              : ''
+          if (path) {
+            if (typeof fileApi.ingestPaths !== 'function') {
+              throw new Error(
+                '附件接口尚未加载，请完全退出 HuiAgent 后重新启动'
+              )
+            }
+            const [attachment] = await fileApi.ingestPaths([path])
+            if (attachment) staged.push(attachment)
+            continue
+          }
+          const bytes = new Uint8Array(await entry.file.arrayBuffer())
+          if (typeof fileApi.ingestClipboardFile === 'function') {
+            staged.push(
+              await fileApi.ingestClipboardFile({
+                name: entry.file.name || undefined,
+                mimeType: entry.mimeType,
+                bytes
+              })
+            )
+            continue
+          }
+          if (
+            entry.mimeType.startsWith('image/') &&
+            typeof fileApi.ingestClipboardImage === 'function'
+          ) {
+            staged.push(
+              await fileApi.ingestClipboardImage({
+                name: entry.file.name || undefined,
+                mimeType: entry.mimeType,
+                bytes
+              })
+            )
+            continue
+          }
+          throw new Error(
+            '当前窗口仍在运行旧版附件接口。请完全退出 HuiAgent 后重新启动，不要只刷新页面'
+          )
+        } catch (error) {
+          errors.push(`${entry.file.name || '剪贴板文件'}：${errorMessage(error)}`)
+        }
       }
-      await addAttachments(staged)
-    } catch (error) {
-      await Promise.all(
-        staged.map((attachment) =>
-          window.hui.files.discardStaged(attachment.id).catch(() => undefined)
-        )
-      )
-      setComposerError(errorMessage(error))
+      if (staged.length > 0) await addAttachments(staged)
+      if (errors.length > 0) setComposerError(errors.join('；'))
     } finally {
       setAttachmentBusy(false)
     }
+  }
+
+  const pasteFiles = async (
+    event: React.ClipboardEvent<HTMLTextAreaElement>
+  ): Promise<void> => {
+    const entries = clipboardFileEntries(event.clipboardData)
+    if (entries.length === 0) return
+    event.preventDefault()
+    await ingestFiles(entries)
+  }
+
+  const hasDraggedFiles = (event: React.DragEvent<HTMLDivElement>): boolean =>
+    Array.from(event.dataTransfer.types).includes('Files')
+
+  const handleDragEnter = (event: React.DragEvent<HTMLDivElement>): void => {
+    if (!hasDraggedFiles(event)) return
+    event.preventDefault()
+    dragDepthRef.current += 1
+    setDragActive(true)
+  }
+
+  const handleDragOver = (event: React.DragEvent<HTMLDivElement>): void => {
+    if (!hasDraggedFiles(event)) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'copy'
+    if (!dragActive) setDragActive(true)
+  }
+
+  const handleDragLeave = (event: React.DragEvent<HTMLDivElement>): void => {
+    if (!hasDraggedFiles(event)) return
+    event.preventDefault()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setDragActive(false)
+  }
+
+  const handleDrop = (event: React.DragEvent<HTMLDivElement>): void => {
+    if (!hasDraggedFiles(event)) return
+    event.preventDefault()
+    dragDepthRef.current = 0
+    setDragActive(false)
+    const entries = fileEntries(Array.from(event.dataTransfer.files))
+    if (entries.length > 0) void ingestFiles(entries)
   }
 
   const updateToken = (value: string, cursor: number): void => {
@@ -913,6 +1205,62 @@ export function ChatView({
       if (await onGoalChange(goalDraft.trim() || null)) setGoalOpen(false)
     } finally {
       setGoalSaving(false)
+    }
+  }
+
+  const openVideoProfile = (): void => {
+    if (!session || !selectedAgent || !isCutAgent) return
+    setPlusOpen(false)
+    closePickers()
+    setVideoProfileDraft(
+      session.videoProfile ??
+        selectedAgent.videoProfile ??
+        createDefaultCutOutputProfile()
+    )
+    setVideoProfileError('')
+    setVideoProfileOpen(true)
+  }
+
+  const saveVideoProfile = async (): Promise<void> => {
+    if (!session || !videoProfileDraft) return
+    setVideoProfileSaving(true)
+    setVideoProfileError('')
+    try {
+      await onSaveVideoProfile(session.id, videoProfileDraft)
+      setVideoProfileOpen(false)
+      onToast('info', '当前对话的剪辑配置已保存，将用于后续计划和返工')
+    } catch (error) {
+      setVideoProfileError(errorMessage(error))
+    } finally {
+      setVideoProfileSaving(false)
+    }
+  }
+
+  const openTrendlumeProfile = (): void => {
+    if (!isVideoCreatorAgent) return
+    if (!session) {
+      onToast('error', '请先创建或选择一个会话')
+      return
+    }
+    setPlusOpen(false)
+    closePickers()
+    setTrendlumeProfileDraft(session.trendlumeProfile)
+    setTrendlumeProfileError('')
+    setTrendlumeProfileOpen(true)
+  }
+
+  const saveTrendlumeProfile = async (): Promise<void> => {
+    if (!session || !trendlumeProfileDraft) return
+    setTrendlumeProfileSaving(true)
+    setTrendlumeProfileError('')
+    try {
+      await onSaveTrendlumeProfile(session.id, trendlumeProfileDraft)
+      setTrendlumeProfileOpen(false)
+      onToast('info', '当前对话的制作配置已保存，将用于后续新建的视频任务')
+    } catch (error) {
+      setTrendlumeProfileError(errorMessage(error))
+    } finally {
+      setTrendlumeProfileSaving(false)
     }
   }
 
@@ -1018,7 +1366,14 @@ export function ChatView({
   const chooseSlashItem = (item: SlashItem): void => {
     const token = slashToken
     closePickers()
-    if (token) replaceToken(token, '')
+    if (token) {
+      replaceToken(
+        token,
+        item.kind === 'skill' && item.skill
+          ? `使用技能「${item.skill.name}」：`
+          : ''
+      )
+    }
     if (item.kind === 'tool' && item.tool) openTool(item.tool)
     else if (item.command) runSlashCommand(item.command)
   }
@@ -1130,14 +1485,49 @@ export function ChatView({
             )}
           </div>
         </div>
-        <button
-          type="button"
-          className="header-settings"
-          title="打开设置"
-          onClick={() => onOpenSettings()}
-        >
-          <Wrench size={16} />
-        </button>
+        <div className="chat-header-actions">
+          {trendlumePreviewAvailable && (
+            <>
+              <button
+                type="button"
+                className="header-settings"
+                title="视频制作配置（引擎、音色、工作流）"
+                aria-label="打开视频制作配置"
+                onClick={openTrendlumeProfile}
+              >
+                <Film size={16} />
+              </button>
+              <button
+                type="button"
+                className={`header-settings ${
+                  trendlumePreviewOpen ? 'active' : ''
+                }`}
+                title={
+                  trendlumePreviewOpen
+                    ? '收起当前会话的视频任务'
+                    : '打开当前会话的视频任务'
+                }
+                aria-label={
+                  trendlumePreviewOpen
+                    ? '收起当前会话的视频任务'
+                    : '打开当前会话的视频任务'
+                }
+                aria-pressed={trendlumePreviewOpen}
+                onClick={onToggleTrendlumePreview}
+              >
+                <PanelRight size={16} />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className="header-settings"
+            title="打开设置"
+            onClick={() => onOpenSettings()}
+          >
+            <Wrench size={16} />
+          </button>
+        </div>
       </header>
 
       <div className="message-feed" ref={feedRef} onScroll={handleFeedScroll}>
@@ -1222,6 +1612,9 @@ export function ChatView({
                   index === turns.length - 1 ? activeRunId : null
                 }
                 delegations={delegations}
+                canBranch={!activeRunId}
+                branching={branching}
+                onBranch={onBranch}
                 onPromote={onPromote}
                 onStopRun={onStopRun}
               />
@@ -1238,13 +1631,49 @@ export function ChatView({
           </div>
         )}
         <div className="composer-stack">
-          <ApprovalDock
-            approvals={pendingApprovals}
-            onApprove={(part, decision, runId) =>
-              onApprove(part, decision, runId)
-            }
-          />
-          <div className={`composer ${busy ? 'busy' : ''}`} ref={composerRef}>
+          {showScrollToBottom &&
+            pendingQuestions.length === 0 &&
+            pendingApprovals.length === 0 && (
+              <button
+                type="button"
+                className="scroll-to-bottom"
+                aria-label="回到底部"
+                title="回到底部"
+                onClick={scrollFeedToBottom}
+              >
+                <ArrowDown size={18} />
+              </button>
+            )}
+          {pendingQuestions.length > 0 ? (
+            <QuestionDock
+              questions={pendingQuestions}
+              onAnswer={onAnswerQuestion}
+            />
+          ) : (
+            <ApprovalDock
+              approvals={pendingApprovals}
+              onApprove={(part, decision, runId) =>
+                onApprove(part, decision, runId)
+              }
+            />
+          )}
+          <div
+            className={`composer ${busy ? 'busy' : ''} ${
+              dragActive ? 'drag-active' : ''
+            }`}
+            ref={composerRef}
+            onDragEnter={handleDragEnter}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+          >
+          {dragActive && (
+            <div className="composer-drop-overlay" aria-hidden="true">
+              <Upload size={22} />
+              <strong>松开以添加图片、视频或文件</strong>
+              <span>支持一次添加多个附件</span>
+            </div>
+          )}
           {attachments.length > 0 && (
             <div className="composer-attachments">
               {attachments.map((attachment) => (
@@ -1274,7 +1703,7 @@ export function ChatView({
                 event.currentTarget.selectionStart
               )
             }
-            onPaste={(event) => void pasteImages(event)}
+            onPaste={(event) => void pasteFiles(event)}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing) return
               if (
@@ -1331,7 +1760,7 @@ export function ChatView({
                     </span>
                     <span>
                       <strong>添加文件</strong>
-                      <small>文本、图片、PDF、Office 文档</small>
+                      <small>文本、图片、视频、PDF、Office 文档</small>
                     </span>
                   </button>
                   <button
@@ -1717,6 +2146,34 @@ export function ChatView({
                 <ListTodo size={13} />
                 <span>{session?.planMode ? '计划中' : '计划'}</span>
               </button>
+              {isCutAgent && (
+                <button
+                  type="button"
+                  className="composer-chip video-profile"
+                  title="为当前对话选择画幅、字幕、配音、音色与额外版本"
+                  disabled={!selectedAgent || busy}
+                  onClick={openVideoProfile}
+                >
+                  <SlidersHorizontal size={13} />
+                  <span>剪辑配置</span>
+                </button>
+              )}
+              {isVideoCreatorAgent && (
+                <button
+                  type="button"
+                  className={`composer-chip video-profile ${
+                    trendlumeProfileOpen || session?.trendlumeProfile
+                      ? 'active'
+                      : ''
+                  }`}
+                  title="为当前对话选择生成引擎、配音音色与 ComfyUI 工作流"
+                  disabled={!session || busy}
+                  onClick={openTrendlumeProfile}
+                >
+                  <SlidersHorizontal size={13} />
+                  <span>制作配置</span>
+                </button>
+              )}
               <div className="permission-control composer-permission">
                 <button
                   type="button"
@@ -1825,13 +2282,151 @@ export function ChatView({
               <AtSign size={10} /> @ 引用文件
             </span>
             <span>
-              <ImageIcon size={10} /> Ctrl + V 粘贴图片
+              <ImageIcon size={10} /> Ctrl + V 粘贴图片/视频
             </span>
             <span>Enter 发送 · Shift + Enter 换行</span>
           </div>
           <span>{permission.description}</span>
         </div>
       </div>
+
+      {videoProfileOpen && session && selectedAgent && (
+        <div
+          className="composer-dialog-backdrop"
+          onPointerDown={() => setVideoProfileOpen(false)}
+        >
+          <div
+            className="composer-dialog video-config-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="video-profile-dialog-title"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <div className="composer-dialog-head">
+              <span className="composer-dialog-icon">
+                <SlidersHorizontal size={18} />
+              </span>
+              <div>
+                <h2 id="video-profile-dialog-title">当前对话剪辑配置</h2>
+                <p>
+                  仅作用于这个 CutAgent 对话。未单独修改时继承
+                  {selectedAgent.name} 的默认参数；Autovideo 仍会在生成计划前返回预览和费用。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="关闭剪辑配置"
+                onClick={() => setVideoProfileOpen(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="video-config-scroll">
+              <VideoProfileEditor
+                value={
+                  videoProfileDraft ??
+                  session.videoProfile ??
+                  selectedAgent.videoProfile ??
+                  createDefaultCutOutputProfile()
+                }
+                onChange={setVideoProfileDraft}
+                disabled={videoProfileSaving}
+                description="用于当前对话生成计划和返工；未单独修改时继承 CutAgent 默认值。"
+              />
+            </div>
+            {videoProfileError && (
+              <div className="form-message error">{videoProfileError}</div>
+            )}
+            <div className="composer-dialog-actions">
+              <span>仅影响当前对话的后续计划，不会修改正在运行的任务</span>
+              <button
+                type="button"
+                className="button subtle"
+                disabled={videoProfileSaving}
+                onClick={() => setVideoProfileOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="button primary"
+                disabled={videoProfileSaving || !videoProfileDraft}
+                onClick={() => void saveVideoProfile()}
+              >
+                {videoProfileSaving ? '保存中…' : '保存剪辑配置'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {trendlumeProfileOpen && session && isVideoCreatorAgent && (
+        <div
+          className="composer-dialog-backdrop"
+          onPointerDown={() => setTrendlumeProfileOpen(false)}
+        >
+          <div
+            className="composer-dialog video-config-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="trendlume-profile-dialog-title"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <div className="composer-dialog-head">
+              <span className="composer-dialog-icon">
+                <Film size={18} />
+              </span>
+              <div>
+                <h2 id="trendlume-profile-dialog-title">当前对话制作配置</h2>
+                <p>
+                  仅作用于这个 VideoCreatorAgent 对话后续创建的新任务。每个对话可以独立选择
+                  LLM、检索、配音音色、图像/视频引擎和 ComfyUI 工作流。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="关闭制作配置"
+                onClick={() => setTrendlumeProfileOpen(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="video-config-scroll">
+              <TrendlumeProfileEditor
+                value={trendlumeProfileDraft}
+                onChange={setTrendlumeProfileDraft}
+                disabled={trendlumeProfileSaving}
+              />
+            </div>
+            {trendlumeProfileError && (
+              <div className="form-message error">{trendlumeProfileError}</div>
+            )}
+            <div className="composer-dialog-actions">
+              <span>
+                已创建的视频任务可在 Trendlume 任务页单独修改；正在运行的任务不受影响
+              </span>
+              <button
+                type="button"
+                className="button subtle"
+                disabled={trendlumeProfileSaving}
+                onClick={() => setTrendlumeProfileOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="button primary"
+                disabled={trendlumeProfileSaving || !trendlumeProfileDraft}
+                onClick={() => void saveTrendlumeProfile()}
+              >
+                {trendlumeProfileSaving ? '保存中…' : '保存制作配置'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {goalOpen && (
         <div

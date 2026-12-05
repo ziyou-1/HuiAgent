@@ -16,6 +16,7 @@ import {
 } from '@shared/defaults'
 import type { HuiDatabase, PluginRecord } from '../db/database'
 import type { ToolSpec } from '../tools/types'
+import { abortError } from '../runtime/process'
 import {
   CORDIS_CJS_SHIM,
   CORDIS_SHIM,
@@ -282,16 +283,27 @@ function renderContent(value: unknown): string {
 async function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
-  message: string
+  message: string,
+  options: { signal?: AbortSignal; onTimeout?: () => void } = {}
 ): Promise<T> {
+  if (options.signal?.aborted) throw abortError()
   let timer: NodeJS.Timeout | undefined
+  let abortListener: (() => void) | undefined
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), timeoutMs)
+    timer = setTimeout(() => {
+      reject(new Error(message))
+      options.onTimeout?.()
+    }, timeoutMs)
+    abortListener = () => reject(abortError())
+    options.signal?.addEventListener('abort', abortListener, { once: true })
   })
   try {
     return await Promise.race([promise, timeout])
   } finally {
     if (timer) clearTimeout(timer)
+    if (abortListener && options.signal) {
+      options.signal.removeEventListener('abort', abortListener)
+    }
   }
 }
 
@@ -941,15 +953,31 @@ export class PluginManager {
         }
       },
       execute: async (input, context) => {
-        const signal = context?.signal ?? new AbortController().signal
         const timeout = definition.timeoutMs && definition.timeoutMs > 0
           ? definition.timeoutMs
           : PLUGIN_TOOL_TIMEOUT_MS
-        const value = await withTimeout(
-          Promise.resolve(definition.execute(input, { signal })),
-          timeout,
-          `插件工具 ${toolName} 调用超时`
-        )
+        const controller = new AbortController()
+        const forwardAbort = (): void => controller.abort()
+        if (context?.signal?.aborted) controller.abort()
+        else {
+          context?.signal?.addEventListener('abort', forwardAbort, { once: true })
+        }
+        let value: unknown
+        try {
+          value = await withTimeout(
+            Promise.resolve(
+              definition.execute(input, { signal: controller.signal })
+            ),
+            timeout,
+            `插件工具 ${toolName} 调用超时`,
+            {
+              signal: context?.signal,
+              onTimeout: () => controller.abort()
+            }
+          )
+        } finally {
+          context?.signal?.removeEventListener('abort', forwardAbort)
+        }
         if (definition.output?.render) {
           try {
             return renderContent(await definition.output.render(input, value))

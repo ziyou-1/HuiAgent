@@ -11,8 +11,8 @@ HuiAgent 是一个本地优先的 Windows 桌面个人智能体。它支持流�
 - **跨会话并发**：不同会话可以同时运行；同一会话一次只执行一个任务，运行状态和审批按会话隔离。
 - **文件夹式会话列表**：侧栏按工作区文件夹分组，同一文件夹可保存多个会话；每个会话显示“未开始 / 执行中 / 已完成 / 失败 / 停止 / 中断”状态及当前执行步骤，状态持久化到本地数据库。
 - **输入框工作台**：输入框内置 `+` 功能菜单、`@` 工作区文件引用和 `/` 指令/工具入口，可添加附件、设置会话目标、切换计划模式、压缩上下文、导出会话和提交本地反馈。
-- **本地 Agent Runtime**：自行控制模型推理、工具调用、审批、结果回传和最大步数。
-- **可配置子 Agent**：每个子 Agent 可独立绑定 Provider、模型、工作区、工具白名单和私有记忆，并可单独新建会话。
+- **本地 Agent Runtime**：自行控制模型推理、工具调用、审批和结果回传，持续执行到完成、失败或用户停止。
+- **可配置子 Agent**：每个子 Agent 可独立绑定 Provider、模型、默认工作区、工具白名单和私有记忆，并可单独新建会话；子 Agent 的单个会话也可以选择其他文件夹。
 - **嵌套委派**：固定根 Agent 通过 `delegate_to_agent` 串行调用子 Agent；每次委派保存为可展开的子会话，只向父 Agent 回传最终结果。
 - **三档对话权限**：每个会话可在“请求批准”“帮我批准”“完全访问”之间切换，后端按权限矩阵强制执行。
 - **独立 Agent 电脑**：默认通过 Hyper-V 虚拟机提供隔离的 Windows 桌面，内嵌约 5 FPS 画面，支持启动、保存、重启、初始快照和手动接管。
@@ -32,6 +32,7 @@ HuiAgent 是一个本地优先的 Windows 桌面个人智能体。它支持流�
 - **Office 与图片**：支持 DOCX/XLSX/PPTX/PDF 读取、创建、编辑和页面渲染，以及图片读取和 OpenAI 兼容图像生成。
 - **持久终端与 Git**：提供 PTY 优先的终端会话、后台任务，以及 Git 状态、差异、提交和 worktree 工具。
 - **视频剪辑 CutAgent**：内置视频子 Agent，通过本机 Cut Bridge 调用 Autovideo，完成素材导入、预览、报价、生产、评估与返工；成片保存到 CutAgent 工作区 `outputs/YYYY-MM-DD/`。
+- **视频创作 VideoCreatorAgent**：内置视频子 Agent，通过 Trendlume 从主题或文案生成脚本、分镜、配音与成片；导出前强制完成技术检查和内容合规检查。
 - **能力清单**：在“设置 → 能力”查看内置工具、可扩展能力、当前 MCP/插件/技能/子 Agent 状态和安装入口。
 - **安全存储**：API Key 和 MCP 敏感配置使用 Electron `safeStorage` 加密，renderer 无法读取明文。
 - **D 盘本地优先**：程序、数据库、缓存、日志、截图、ISO、VHDX、检查点和备份统一位于 `D:\HuiAgent`，不包含云同步。
@@ -54,6 +55,7 @@ Electron 主进程
       │    ├─ McpManager：stdio / Streamable HTTP
       │    ├─ PluginManager：外部插件、DSH 兼容层、工具与提示词注入
       │    ├─ SkillManager：SKILL.md、资源读取、脚本执行与按需加载
+      │    ├─ TrendlumeRuntime：视频创作 API、FFmpeg 质检与审核闸门
       │    ├─ BrowserManager：Playwright 隔离 Edge、页面快照与截图
       │    ├─ WebService：搜索、网页抓取与网络地址策略
       │    ├─ LspManager：语言服务器、诊断、定义、引用与符号
@@ -68,7 +70,7 @@ Electron 主进程
       ├─ safeStorage：密钥、桥 Token 与自动登录密码加密
       └─ D:\HuiAgent：App / Data / VM / ISO / Downloads / Plugins / Skills / Runtimes / Browser / Terminal / Artifacts / Temp / Backups
       │
-外部资源：模型 API、工作区文件、PowerShell、MCP Server
+外部资源：模型 API、工作区文件、PowerShell、MCP Server、Trendlume
 ```
 
 HuiAgent 不复用 Codex、Claude Code 或其他完整 Agent 执行系统。底层复用 AI SDK、MCP SDK、Electron 与 SQLite，Agent Loop、审批、上下文、记忆和产品界面均为本项目实现。
@@ -86,7 +88,7 @@ HuiAgent 将 Agent 拆成三层：
 - 父 Agent 只传递任务目标、必要资料和期望输出，不继承父会话历史。
 - 子 Agent 使用自己的模型、工作区、工具和私有记忆，只把最终结果回传给父 Agent。
 - 子 Agent 继承父会话的权限模式，工具审批仍按该模式生效；停止根任务会取消其子任务。
-- 单次根任务最多委派 6 次，不允许递归委派。Agent 不设总步数上限，会持续执行到返回最终答复或用户停止；同一工具、相同参数和相同结果连续出现 3 次时会触发死循环保护。
+- 单次根任务最多委派 6 次，不允许递归委派。普通任务不设默认步数、工具调用次数或 token 上限，会持续执行到完成、失败或用户停止；同一工具、相同参数和相同结果连续出现 3 次时会触发死循环保护。
 - 委派子会话可从工具卡“转为独立会话”，之后进入对应子 Agent 的侧栏工作区继续聊天。
 
 委派会话固定使用隔离 Agent 虚拟机，不能继承根会话的“当前 Windows”目标；转为独立会话后仍需按现有双重确认流程切换目标。
@@ -106,10 +108,41 @@ HuiAgent 与 Autovideo 保持独立部署。根 Agent 首次把视频任务委�
 
 - 首次视频工具调用自动启动 Autovideo；连续空闲 10 分钟后停止，可在设置中调整。
 - 有视频任务运行时关闭主窗口只隐藏到托盘。显式退出 HuiAgent 后 Autovideo 可继续完成当前任务，下次启动会补发聊天结果和未发送通知。
-- 只有 `known-free` 且总价为 0 的计划自动执行。付费或未知成本必须逐次确认；素材上传和取消也需要确认。
+- 计划中的费用明细仅作展示，不参与执行审批；无论金额或报价置信度如何，计划生成后都可自动执行。素材上传和取消仍需逐次确认。
+- 字幕关键词高亮：`outputProfile.subtitleHighlightKeywords` 非空时，Autovideo 会在 ASS 字幕中把匹配词渲染为 `subtitleHighlightColor`（默认 `#FFD84D` 金黄色），词后自动恢复正文颜色；对上传的 SRT 同样生效。
 - 最终成片硬链接或复制到 CutAgent 工作区 `outputs/YYYY-MM-DD/`，预览保存在 HuiAgent 产物目录。
 
-CutAgent 工具包括：`cut_service_status`、`cut_import_assets`、`cut_list_assets`、`cut_plan_production`、`cut_plan_rework`、`cut_execute_plan`、`cut_query_job`、`cut_list_jobs`、`cut_evaluate_job` 和 `cut_cancel_job`。HuiAgent 不调用 Autovideo 自带的 LLM Agent。
+CutAgent 工具包括：`cut_service_status`、`cut_import_assets`、`cut_list_assets`、`cut_list_voices`、`cut_plan_production`、`cut_plan_rework`、`cut_execute_plan`、`cut_query_job`、`cut_list_jobs`、`cut_evaluate_job` 和 `cut_cancel_job`。音色列表直接读取 Autovideo 当前 TTS 服务；ComfyUI 模式下与 `DLFCosyVoiceTTS` 节点选项保持一致。HuiAgent 不调用 Autovideo 自带的 LLM Agent。
+
+## 视频创作 VideoCreatorAgent
+
+`VideoCreatorAgent` 把“创作、成片检查、合规检查”合并为一个内置子 Agent，适合从主题、文案或商品资料直接生成可交付短视频。它可以由根 Agent 通过 `delegate_to_agent` 调用，也可以从侧栏独立新建会话使用。
+
+与 `CutAgent` 的分工：
+
+- `CutAgent` 面向已有素材的自动化剪辑、报价、生产与返工，底层使用 Autovideo。
+- `VideoCreatorAgent` 面向从零生成脚本、分镜、配音和成片，底层使用 Trendlume。
+- 两者都不会调用上游产品自带的 LLM Agent；模型推理和工具编排仍由 HuiAgent 完成。
+
+前置条件：
+
+- Trendlume 运行在回环地址，默认 `http://127.0.0.1:8000`；只允许 `localhost`、`127.0.0.1` 和 `::1`。
+- 在“设置 → 视频”填写 Trendlume 服务地址、项目目录和输出工作区，并可执行连接测试。
+- 本机 `ffmpeg` 与 `ffprobe` 可用。它们用于校验成片文件、音视频流、时长、画幅，并抽取关键帧。
+
+导出规则：
+
+- 最终成片必须是 Trendlume 任务中的 `final_video` 产物。
+- 同一会话、同一任务、同一 Job 和同一产物，必须同时通过技术检查与内容合规检查，才允许导出。
+- 技术检查校验文件完整性、SHA-256、音视频流、时长和画幅；合规检查重新读取任务、分镜、来源和营销用语。
+- 成片写入 VideoCreatorAgent 工作区 `outputs/YYYY-MM-DD/`，并生成 `.review.json` 审计报告。
+- 第一版不自动发布到第三方平台，只负责生成、审核和导出。
+- 字幕关键词高亮：`trendlume_create_video` 支持 `subtitleHighlightColor` 和 `subtitleHighlightKeywords`，Trendlume 在 ASS 字幕中按关键词插入颜色标签；留空时不启用。
+- 只有 `VideoCreatorAgent` 会话显示右侧任务栏；其他 Agent 不显示该入口。
+- 右侧栏按当前会话隔离，只列出该会话创建并持久化关联的 Trendlume 任务，再嵌入对应任务详情页；不会展示整个工作台或其他会话的项目与任务。
+- Trendlume 工作台地址可在“设置 → 视频”中修改，默认 `http://127.0.0.1:3001`。
+
+VideoCreatorAgent 工具包括：`trendlume_status`、`trendlume_list_projects`、`trendlume_get_task`、`trendlume_create_video`、`trendlume_approve_task`、`trendlume_start_production`、`trendlume_get_job`、`trendlume_retry_scene`、`trendlume_check_artifact`、`trendlume_check_compliance` 和 `trendlume_export`。
 
 ## 开发环境
 
@@ -157,7 +190,12 @@ Model: deepseek-chat
 | `list_directory` | 读取 | 最多 300 个条目，递归深度 3 |
 | `read_file` | 读取 | 单个文件最大 1 MB |
 | `write_file` | 写入 | 单个文件最大 1 MB |
+| `apply_patch` | 写入 | 受控多文件补丁；上下文必须精确匹配，单次最多 40 个文件 |
 | `run_command` | 执行 | PowerShell，超时 120 秒，输出截断至 50 KB |
+| `todo_write` | 读取 | 不依赖工作区；维护多步骤任务清单，最多一个进行中事项 |
+| `ask_user_question` | 读取 | 不依赖工作区；暂停任务，等待用户选择或自由回答 |
+
+修改现有文件时优先使用 `apply_patch`，避免模型用 `write_file` 整文件覆盖。HuiAgent 从工作区、Git 仓库根目录以及当前工具实际访问的子目录加载 `AGENTS.md`；更接近目标文件的规则优先，但不得覆盖系统安全策略和用户明确指令。
 
 扩展能力工具按工作区和当前设置动态加载：
 
@@ -202,6 +240,9 @@ Model: deepseek-chat
 | `/attach` | 选择附件 |
 | `/export` | 导出会话 ZIP |
 | `/feedback` | 打开本地反馈表单 |
+| `/技能名称` | 插入“使用技能「技能名称」：”提示，继续输入具体任务 |
+
+已启用且加载成功的技能会以技能名称出现在 `/` 菜单中，可按名称或描述过滤，例如 `/grilling`。选择技能后会插入“使用技能「grilling」：”前缀，随后输入具体任务即可；模型会通过 `load_skill` 读取完整说明。禁用或加载失败的技能不会显示。
 
 选择工具后会显示基于工具 JSON Schema 的参数表单；对象和数组使用 JSON 输入。直接调用仍受当前会话权限、计划模式、子 Agent 工具白名单和审批流程约束，不会绕过服务端安全检查。
 
@@ -456,7 +497,7 @@ E2E 测试会启动本地 Mock OpenAI 服务，验证首次配置、流式回复
 - 不包含完整 DSH/Cordis 运行时；DSH UI、settings、agent/llm 服务类插件暂不兼容
 - 不包含插件市场；当前通过 npm/Git/本地文件夹安装
 - 浏览器首版仅使用 Microsoft Edge，不支持 Firefox/WebKit 或完整 DevTools 协议操作
-- 不包含 `run_code` 沙箱、`todo_write`、`workflow`、`ralph`、`ask_user_question` 或内置定时调度
+- 不包含 `run_code` 沙箱、`workflow`、`ralph` 或内置定时调度
 - 图像生成依赖用户配置的 OpenAI 兼容接口；Office 转换和渲染依赖本机 LibreOffice
 - Python LSP、Go LSP、Rust LSP 和 Office 运行时依赖本机工具链，安装失败会在能力页显示原因
 - 子 Agent 首版仅支持串行委派，不支持父子运行中双向对话或并行子任务

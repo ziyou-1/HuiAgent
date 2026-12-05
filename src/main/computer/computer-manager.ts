@@ -100,6 +100,7 @@ export class ComputerManager {
     { level: number | null; checkedAt: number }
   >()
   private readonly pendingApprovals = new Map<string, string>()
+  private sessionActiveGuard: (sessionId: string) => boolean = () => false
 
   constructor(
     private readonly db: HuiDatabase,
@@ -423,12 +424,15 @@ export class ComputerManager {
   }
 
   async frame(sessionId: string): Promise<ComputerFrame | null> {
+    if (this.emergencyStopped) return null
     if (this.targetFor(sessionId) === 'host') {
-      return this.cua.frame()
+      return this.cua.frame((windows) => this.assertAllowedWindows(windows))
     }
     const endpoint = await this.endpoint(sessionId)
     try {
-      return await this.bridge.frame(endpoint)
+      return await this.bridge.frame(endpoint, (activeWindow, windows) =>
+        this.assertAllowedWindows(windows, activeWindow)
+      )
     } catch {
       return null
     }
@@ -445,6 +449,9 @@ export class ComputerManager {
       tile?: boolean
     }
   ): Promise<ComputerZoom[]> {
+    if (this.emergencyStopped) {
+      throw new Error('紧急停止已生效，HuiAgent 不能继续观察或放大电脑画面')
+    }
     if (this.targetFor(sessionId) !== 'host') {
       throw new Error('电脑局部放大目前仅支持当前 Windows 目标')
     }
@@ -452,6 +459,9 @@ export class ComputerManager {
   }
 
   async regions(sessionId: string, snapshotId: string): Promise<ComputerRegion[]> {
+    if (this.emergencyStopped) {
+      throw new Error('紧急停止已生效，HuiAgent 不能继续解析电脑画面')
+    }
     if (this.targetFor(sessionId) !== 'host') {
       throw new Error('视觉区域解析目前仅支持当前 Windows 目标')
     }
@@ -523,10 +533,19 @@ export class ComputerManager {
     sessionId: string,
     input: ComputerObserveInput = {}
   ): Promise<ComputerObservation> {
+    if (this.emergencyStopped) {
+      throw new Error('紧急停止已生效，HuiAgent 不能继续观察电脑画面')
+    }
     const notes = this.note(sessionId, { action: 'get' }).text
     if (this.targetFor(sessionId) === 'host') {
-      const observation = await this.cua.observe(input)
+      const observation = await this.cua.observe(input, {
+        guard: (window, activeWindow) =>
+          this.assertAllowedWindow(window, activeWindow)
+      })
       this.assertAllowedWindow(observation.window, observation.activeWindow)
+      if (observation.scope === 'screen') {
+        this.assertAllowedWindows(observation.windows, observation.activeWindow)
+      }
       const withNotes = { ...observation, notes }
       this.lastObservations.set(sessionId, withNotes)
       return withNotes
@@ -541,6 +560,9 @@ export class ComputerManager {
     const result = await this.bridge.observe(endpoint, options)
     const observation = { ...this.toObservation(endpoint.target, result), notes }
     this.assertAllowedWindow(observation.window, observation.activeWindow)
+    if (observation.scope === 'screen') {
+      this.assertAllowedWindows(observation.windows, observation.activeWindow)
+    }
     this.lastObservations.set(sessionId, observation)
     return observation
   }
@@ -605,6 +627,9 @@ export class ComputerManager {
   ): Promise<Session> {
     if (target !== 'agent' && target !== 'host') throw new Error('电脑目标无效')
     const current = this.db.getSession(sessionId)
+    if (this.sessionActiveGuard(sessionId)) {
+      throw new Error('当前会话正在运行，请先停止任务再切换电脑目标')
+    }
     if (current?.kind === 'delegated' && target === 'host') {
       throw new Error('委派子会话不能切换到当前 Windows，请先转为独立会话')
     }
@@ -624,6 +649,10 @@ export class ComputerManager {
     if (target === 'agent') this.manualTakeover = false
     await this.notify(sessionId)
     return session
+  }
+
+  setSessionActiveGuard(guard: (sessionId: string) => boolean): void {
+    this.sessionActiveGuard = guard
   }
 
   async emergencyStop(): Promise<ComputerStatus> {
@@ -671,6 +700,9 @@ export class ComputerManager {
     zoomId?: string,
     expect?: ComputerActInput['expect']
   ): Promise<ComputerObservation> {
+    if (this.emergencyStopped) {
+      throw new Error('紧急停止已生效，HuiAgent 不能执行电脑动作')
+    }
     if (actions.length > MAX_COMPUTER_ACTIONS) {
       throw new Error(`一次最多执行 ${MAX_COMPUTER_ACTIONS} 个电脑动作`)
     }
@@ -772,8 +804,10 @@ export class ComputerManager {
     window: ComputerWindow | null,
     activeWindow: string
   ): void {
-    if (!window) return
-    const identity = `${window.title} ${window.processName} ${window.className} ${activeWindow}`
+    const identity = window
+      ? `${window.title} ${window.processName} ${window.className} ${activeWindow}`
+      : activeWindow
+    if (!identity.trim()) return
     if (!BLOCKED_WINDOW_PATTERN.test(identity)) return
     if (/consent\.exe|lockapp\.exe|logonui\.exe|UAC|安全桌面/i.test(identity)) {
       throw new Error(
@@ -783,6 +817,21 @@ export class ComputerManager {
     throw new Error(
       '已拒绝：密码管理器、银行、支付或 Windows 安全中心窗口默认禁止 HuiAgent 操作。请手动处理。'
     )
+  }
+
+  private assertAllowedWindows(
+    windows: ComputerWindow[],
+    activeWindow = ''
+  ): void {
+    const foreground =
+      activeWindow || windows.find((window) => window.isForeground)?.title || ''
+    if (windows.length === 0) {
+      this.assertAllowedWindow(null, foreground)
+      return
+    }
+    for (const window of windows) {
+      this.assertAllowedWindow(window, foreground)
+    }
   }
 
   async probeProcessIntegrity(pid: number): Promise<number | null> {

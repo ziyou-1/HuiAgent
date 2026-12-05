@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
+  cp,
   copyFile,
   mkdir,
   readFile,
@@ -27,12 +28,13 @@ import {
 } from './attachment-types'
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const MAX_VIDEO_BYTES = 1024 * 1024 * 1024
+const MAX_VIDEO_BUFFER_BYTES = 256 * 1024 * 1024
 const MAX_TEXT_BYTES = 256 * 1024
 const MAX_DOCUMENT_CHARS = 100_000
 const STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
-export const MAX_ATTACHMENTS_PER_MESSAGE = 5
-export const MAX_ATTACHMENTS_TOTAL_BYTES = 50 * 1024 * 1024
+export const MAX_ATTACHMENTS_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
 interface StagedAttachment {
   attachment: FileAttachment
@@ -60,6 +62,40 @@ function isInside(root: string, target: string): boolean {
 
 function normalizeText(raw: string): string {
   return raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+}
+
+function extensionForVideoMime(
+  name: string | undefined,
+  mimeType: string
+): string | null {
+  const namedExtension = name ? extname(name).toLowerCase() : ''
+  if (classifyAttachment(name ?? '') === 'video' && namedExtension) {
+    return namedExtension
+  }
+  switch (mimeType.toLowerCase()) {
+    case 'video/mp4':
+      return '.mp4'
+    case 'video/quicktime':
+      return '.mov'
+    case 'video/webm':
+      return '.webm'
+    case 'video/x-matroska':
+      return '.mkv'
+    case 'video/x-msvideo':
+      return '.avi'
+    case 'video/x-ms-wmv':
+      return '.wmv'
+    case 'video/x-flv':
+      return '.flv'
+    case 'video/mpeg':
+      return '.mpg'
+    case 'video/mp2t':
+      return '.m2ts'
+    case 'video/3gpp':
+      return '.3gp'
+    default:
+      return null
+  }
 }
 
 export class AttachmentService {
@@ -96,20 +132,28 @@ export class AttachmentService {
 
   async ingestPaths(paths: string[]): Promise<FileAttachment[]> {
     const unique = [...new Set(paths.map((path) => resolve(path)))]
-    if (unique.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-      throw new Error(`单条消息最多添加 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`)
-    }
     let total = 0
     for (const path of unique) {
       const info = await stat(path)
       if (!info.isFile()) throw new Error(`不是普通文件：${basename(path)}`)
-      if (info.size > MAX_ATTACHMENT_BYTES) {
-        throw new Error(`文件超过 20 MB：${basename(path)}`)
+      const kind = classifyAttachment(basename(path))
+      if (!kind) {
+        throw new Error(
+          `暂不支持该文件类型：${basename(path)}。支持文本/代码、图片、视频、PDF、DOCX、XLSX 和 PPTX。`
+        )
+      }
+      const limit = kind === 'video' ? MAX_VIDEO_BYTES : MAX_ATTACHMENT_BYTES
+      if (info.size > limit) {
+        throw new Error(
+          `${kind === 'video' ? '视频' : '文件'}超过 ${
+            kind === 'video' ? '1 GB' : '20 MB'
+          }：${basename(path)}`
+        )
       }
       total += info.size
     }
     if (total > MAX_ATTACHMENTS_TOTAL_BYTES) {
-      throw new Error('附件总大小不能超过 50 MB')
+      throw new Error('附件总大小不能超过 2 GB')
     }
     const attachments: FileAttachment[] = []
     for (const path of unique) {
@@ -177,14 +221,55 @@ export class AttachmentService {
     }
   }
 
+  async ingestClipboardFile(input: {
+    name?: string
+    mimeType: string
+    bytes: Uint8Array
+  }): Promise<FileAttachment> {
+    if (input.mimeType.toLowerCase().startsWith('image/')) {
+      return this.ingestClipboardImage(input)
+    }
+    const extension = extensionForVideoMime(input.name, input.mimeType)
+    if (!extension) {
+      throw new Error(
+        '剪贴板文件格式不受支持，仅支持图片或 MP4、MOV、WebM、MKV、AVI 等视频'
+      )
+    }
+    const bytes = Buffer.from(input.bytes)
+    if (bytes.length === 0) throw new Error('剪贴板视频为空')
+    if (bytes.length > MAX_VIDEO_BUFFER_BYTES) {
+      throw new Error(
+        '无法读取该视频的本地路径，且文件超过 256 MB。请使用“添加文件”或直接拖拽视频。'
+      )
+    }
+    const temporaryDirectory = join(
+      this.stagingRoot,
+      `.clipboard-${randomUUID()}`
+    )
+    await mkdir(temporaryDirectory, { recursive: true })
+    try {
+      const requestedName = input.name?.trim()
+        ? safeName(input.name)
+        : `粘贴视频-${new Date()
+            .toISOString()
+            .replace(/[-:TZ.]/g, '')
+            .slice(0, 14)}${extension}`
+      const displayName = extname(requestedName)
+        ? requestedName
+        : `${requestedName}${extension}`
+      const sourcePath = join(temporaryDirectory, `source${extension}`)
+      await writeFile(sourcePath, bytes)
+      return await this.ingestPath(sourcePath, displayName)
+    } finally {
+      await rm(temporaryDirectory, { recursive: true, force: true })
+    }
+  }
+
   async finalize(
     attachmentIds: string[],
     sessionId: string
   ): Promise<FileAttachment[]> {
     const ids = [...new Set(attachmentIds)]
-    if (ids.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-      throw new Error(`单条消息最多添加 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`)
-    }
     const result: FileAttachment[] = []
     for (const id of ids) {
       const staged = await this.readStaged(id)
@@ -209,6 +294,59 @@ export class AttachmentService {
   async removeSession(sessionId: string): Promise<void> {
     this.assertId(sessionId)
     await rm(join(this.root, sessionId), { recursive: true, force: true })
+  }
+
+  async cloneForSession(
+    sourceSessionId: string,
+    targetSessionId: string,
+    values: FileAttachment[]
+  ): Promise<Map<string, FileAttachment>> {
+    this.assertId(sourceSessionId)
+    this.assertId(targetSessionId)
+    const cloned = new Map<string, FileAttachment>()
+    const prefix = `${sourceSessionId}/`
+    for (const attachment of values) {
+      if (cloned.has(attachment.storageKey)) continue
+      if (!attachment.storageKey.startsWith(prefix)) {
+        throw new Error('附件不属于源会话，无法创建分支')
+      }
+      const [, attachmentId] = attachment.storageKey.split('/')
+      if (!attachmentId) throw new Error('附件存储路径无效')
+      this.assertId(attachmentId)
+      const sourceDirectory = join(this.root, sourceSessionId, attachmentId)
+      const targetDirectory = join(this.root, targetSessionId, attachmentId)
+      await mkdir(join(this.root, targetSessionId), { recursive: true })
+      await cp(sourceDirectory, targetDirectory, {
+        recursive: true,
+        errorOnExist: true,
+        force: false
+      })
+      const metadataPath = join(
+        targetDirectory,
+        '.huiagent-attachment.json'
+      )
+      const staged = JSON.parse(
+        await readFile(metadataPath, 'utf8')
+      ) as StagedAttachment
+      if (!staged.attachment || staged.attachment.id !== attachmentId) {
+        throw new Error('附件记录无效')
+      }
+      const targetPath = join(targetDirectory, basename(staged.originalPath))
+      const updated: FileAttachment = {
+        ...staged.attachment,
+        storageKey: relative(this.root, targetPath).split('\\').join('/')
+      }
+      await writeFile(
+        metadataPath,
+        JSON.stringify({
+          attachment: updated,
+          originalPath: targetPath
+        } satisfies StagedAttachment),
+        'utf8'
+      )
+      cloned.set(attachment.storageKey, updated)
+    }
+    return cloned
   }
 
   async readImage(
@@ -260,6 +398,31 @@ export class AttachmentService {
     return readFile(this.resolveStorageKey(attachment.storageKey))
   }
 
+  async resolveStored(
+    sessionId: string,
+    attachmentId: string
+  ): Promise<{ attachment: FileAttachment; path: string }> {
+    this.assertId(sessionId)
+    this.assertId(attachmentId)
+    const directory = join(this.root, sessionId, attachmentId)
+    const raw = await readFile(
+      join(directory, '.huiagent-attachment.json'),
+      'utf8'
+    )
+    const staged = JSON.parse(raw) as StagedAttachment
+    if (!staged.attachment || staged.attachment.id !== attachmentId) {
+      throw new Error('附件记录无效')
+    }
+    const target = join(directory, basename(staged.originalPath))
+    const info = await stat(target)
+    if (!info.isFile()) throw new Error('附件文件不存在')
+    const storageKey = relative(this.root, target).split('\\').join('/')
+    return {
+      attachment: { ...staged.attachment, storageKey },
+      path: target
+    }
+  }
+
   private async ingestPath(
     sourcePath: string,
     displayName = basename(sourcePath)
@@ -267,7 +430,7 @@ export class AttachmentService {
     const kind = classifyAttachment(displayName)
     if (!kind) {
       throw new Error(
-        `暂不支持该文件类型：${displayName}。支持文本/代码、图片、PDF、DOCX、XLSX 和 PPTX。`
+        `暂不支持该文件类型：${displayName}。支持文本/代码、图片、视频、PDF、DOCX、XLSX 和 PPTX。`
       )
     }
     const id = randomUUID()
@@ -307,7 +470,7 @@ export class AttachmentService {
       mimeType = 'image/png'
       width = metadata.width
       height = metadata.height
-    } else {
+    } else if (kind === 'document') {
       const extracted = await this.office.extractText(
         targetPath,
         MAX_DOCUMENT_CHARS

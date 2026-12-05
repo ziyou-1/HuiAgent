@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { ChatEvent } from '@shared/contracts'
+import type { ChatEvent, CutOutputProfileSettings } from '@shared/contracts'
+import type { AttachmentService } from '../attachments/attachment-service'
 import type { HuiDatabase } from '../db/database'
 import type { SecretStore } from '../security/secret-store'
 import type { ToolSpec } from '../tools/types'
@@ -11,6 +12,7 @@ import { VideoServiceManager } from './video-service-manager'
 
 export interface VideoRuntimeOptions {
   db: HuiDatabase
+  attachments: AttachmentService
   secrets: SecretStore
   dataDir: string
   artifactsDir: string
@@ -51,14 +53,20 @@ export class VideoRuntime {
     this.watcher.start()
   }
 
-  getTools(workspacePath: string | null, sessionId: string): ToolSpec[] {
+  getTools(
+    workspacePath: string | null,
+    sessionId: string,
+    outputProfileDefaults?: CutOutputProfileSettings | null
+  ): ToolSpec[] {
     return getVideoTools({
       db: this.options.db,
+      attachments: this.options.attachments,
       manager: this.manager,
       client: this.client,
       workspacePath,
       sessionId,
-      previewDir: this.previewDir
+      previewDir: this.previewDir,
+      outputProfileDefaults
     })
   }
 

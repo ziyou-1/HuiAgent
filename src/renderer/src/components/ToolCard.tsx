@@ -11,7 +11,12 @@ import {
   X
 } from 'lucide-react'
 import { useState } from 'react'
-import type { ToolAttachment, ToolPart } from '@shared/contracts'
+import type {
+  ToolAttachment,
+  ToolPart,
+  VideoJobStatus
+} from '@shared/contracts'
+import { videoArtifactUrl } from '@shared/video-preview'
 import { formatJson } from '../lib/format'
 import { LinkifiedText } from './LinkifiedText'
 
@@ -46,7 +51,8 @@ export const toolSourceLabels: Record<ToolPart['source'], string> = {
   image: '图像',
   terminal: '终端',
   git: 'Git',
-  video: '视频'
+  video: '视频',
+  trendlume: 'Trendlume'
 }
 
 export function ToolStatusIcon({
@@ -61,14 +67,97 @@ export function ToolStatusIcon({
   return <Clock3 size={15} />
 }
 
+const videoJobStatusLabels: Record<VideoJobStatus, string> = {
+  PENDING: '等待中',
+  QUEUED: '排队中',
+  RUNNING: '生成中',
+  RETRYING: '重试中',
+  SUCCEEDED: '已完成',
+  FAILED: '生成失败',
+  CANCELED: '已取消',
+  TIMEOUT: '已超时',
+  UNKNOWN: '状态未知'
+}
+
+function videoJobToolStatus(status: VideoJobStatus): ToolPart['status'] {
+  if (status === 'SUCCEEDED') return 'completed'
+  if (status === 'FAILED' || status === 'TIMEOUT') return 'error'
+  if (status === 'CANCELED') return 'cancelled'
+  if (status === 'RUNNING' || status === 'RETRYING') return 'running'
+  return 'pending'
+}
+
 export function ToolAttachments({
   toolCallId,
-  attachments
+  attachments,
+  compact = false
 }: {
   toolCallId: string
   attachments: ToolAttachment[]
+  compact?: boolean
 }): React.JSX.Element {
   const [active, setActive] = useState<ToolAttachment | null>(null)
+  const thumbnails = (
+    <div
+      className={`tool-thumbnails${compact ? ' compact' : ''}`}
+      aria-label="工具图片"
+    >
+      {attachments.map((attachment, index) => (
+        <button
+          type="button"
+          className="tool-thumbnail"
+          key={`${toolCallId}-attachment-${index}`}
+          aria-label={`查看${attachment.type === 'screenshot' ? '截图' : '图片'} ${index + 1}`}
+          onClick={() => setActive(attachment)}
+        >
+          <img
+            src={`data:${attachment.mimeType};base64,${attachment.data}`}
+            alt={
+              attachment.type === 'screenshot'
+                ? `电脑截图 ${index + 1}`
+                : `图片结果 ${index + 1}`
+            }
+          />
+          <span>
+            {attachment.type === 'screenshot' ? '截图' : '图片'} {index + 1}
+          </span>
+        </button>
+      ))}
+    </div>
+  )
+  const overlay = active && (
+    <div
+      className="tool-image-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="图片预览"
+      onPointerDown={() => setActive(null)}
+    >
+      <button
+        type="button"
+        className="tool-image-close"
+        aria-label="关闭图片预览"
+        onClick={() => setActive(null)}
+      >
+        <X size={18} />
+      </button>
+      <img
+        className="tool-image-full"
+        src={`data:${active.mimeType};base64,${active.data}`}
+        alt={active.type === 'screenshot' ? '电脑截图预览' : '图片结果预览'}
+        onPointerDown={(event) => event.stopPropagation()}
+      />
+    </div>
+  )
+
+  if (compact) {
+    return (
+      <>
+        {thumbnails}
+        {overlay}
+      </>
+    )
+  }
 
   return (
     <>
@@ -80,54 +169,9 @@ export function ToolAttachments({
           </span>
           <ChevronDown size={13} />
         </summary>
-        <div className="tool-thumbnails" aria-label="工具图片">
-          {attachments.map((attachment, index) => (
-            <button
-              type="button"
-              className="tool-thumbnail"
-              key={`${toolCallId}-attachment-${index}`}
-              aria-label={`查看${attachment.type === 'screenshot' ? '截图' : '图片'} ${index + 1}`}
-              onClick={() => setActive(attachment)}
-            >
-              <img
-                src={`data:${attachment.mimeType};base64,${attachment.data}`}
-                alt={
-                  attachment.type === 'screenshot'
-                    ? `电脑截图 ${index + 1}`
-                    : `图片结果 ${index + 1}`
-                }
-              />
-              <span>
-                {attachment.type === 'screenshot' ? '截图' : '图片'} {index + 1}
-              </span>
-            </button>
-          ))}
-        </div>
+        {thumbnails}
       </details>
-      {active && (
-        <div
-          className="tool-image-overlay"
-          role="dialog"
-          aria-modal="true"
-          aria-label="图片预览"
-          onPointerDown={() => setActive(null)}
-        >
-          <button
-            type="button"
-            className="tool-image-close"
-            aria-label="关闭图片预览"
-            onClick={() => setActive(null)}
-          >
-            <X size={18} />
-          </button>
-          <img
-            className="tool-image-full"
-            src={`data:${active.mimeType};base64,${active.data}`}
-            alt={active.type === 'screenshot' ? '电脑截图预览' : '图片结果预览'}
-            onPointerDown={(event) => event.stopPropagation()}
-          />
-        </div>
-      )}
+      {overlay}
     </>
   )
 }
@@ -136,41 +180,92 @@ export function ToolCard({
   part,
   canApprove = false,
   onApprove,
-  showApprovalActions = true
+  showApprovalActions = true,
+  defaultOpen = false,
+  videoUpdateCount = 0
 }: {
   part: ToolPart
   canApprove?: boolean
   onApprove?: (decision: 'allow' | 'allow-task' | 'deny') => void
   showApprovalActions?: boolean
+  defaultOpen?: boolean
+  videoUpdateCount?: number
 }): React.JSX.Element {
   const canGrantTask =
     part.approvalRisk === 'safe' &&
     part.toolName === 'computer_act'
+  const videoJob = part.videoJob
+  const videoStatus = videoJob?.status
+  const videoStatusText = videoStatus
+    ? videoJobStatusLabels[videoStatus]
+    : ''
+  const videoProgress = videoJob
+    ? Math.max(0, Math.min(100, videoJob.progress))
+    : 0
+  const playableArtifact =
+    videoJob?.status === 'SUCCEEDED' && videoJob.localOutputPath
+      ? videoJob.artifacts.find(
+          (artifact) => artifact.variant === 'final' && artifact.localPath
+        ) ??
+        videoJob.artifacts.find((artifact) => artifact.localPath)
+      : undefined
+  const videoPreviewUrl =
+    videoJob?.status === 'SUCCEEDED' && videoJob.localOutputPath
+      ? videoArtifactUrl(
+          videoJob.autovideoJobId,
+          playableArtifact?.variant || 'final'
+        )
+      : null
   return (
-    <details className={`tool-card tool-${part.status}`}>
+    <details
+      className={`tool-card tool-${part.status}${
+        videoStatus ? ` tool-video-${videoStatus.toLowerCase()}` : ''
+      }`}
+      open={defaultOpen || undefined}
+    >
       <summary className="tool-topline">
         <div className="tool-title">
           <span className="tool-icon">
             <ShieldAlert size={16} />
           </span>
           <div>
-            <strong>{part.displayName}</strong>
+            <strong>{videoJob?.title || part.displayName}</strong>
             <span>
-              {toolSourceLabels[part.source]} ·{' '}
-              {part.target === 'host'
-                ? '当前 Windows（高风险）'
-                : part.target === 'agent'
-                  ? '隔离虚拟机'
-                  : part.risk === 'execute'
-                    ? '高权限'
-                    : part.risk}
+              {videoJob
+                ? `${part.displayName}${
+                    videoUpdateCount > 1
+                      ? ` · 已更新 ${videoUpdateCount} 次`
+                      : ''
+                  }`
+                : `${toolSourceLabels[part.source]} · ${
+                    part.target === 'host'
+                      ? '当前 Windows（高风险）'
+                      : part.target === 'agent'
+                        ? '隔离虚拟机'
+                        : part.risk === 'execute'
+                          ? '高权限'
+                          : part.risk
+                  }`}
             </span>
           </div>
         </div>
         <span className="tool-topline-end">
+          {videoJob && (
+            <span className="tool-video-inline-progress" aria-hidden="true">
+              <span style={{ width: `${videoProgress}%` }} />
+            </span>
+          )}
           <span className="tool-status">
-            <ToolStatusIcon status={part.status} />
-            {toolStatusLabel(part)}
+            <ToolStatusIcon
+              status={
+                videoStatus
+                  ? videoJobToolStatus(videoStatus)
+                  : part.status
+              }
+            />
+            {videoStatus
+              ? `${videoStatusText} ${Math.round(videoProgress)}%`
+              : toolStatusLabel(part)}
           </span>
           <ChevronDown size={14} className="tool-card-chevron" />
         </span>
@@ -200,16 +295,30 @@ export function ToolCard({
               <strong>{part.videoJob.title || part.videoJob.autovideoJobId}</strong>
               <span>{part.videoJob.status}</span>
             </div>
-            <div
-              className="tool-progress"
-              aria-label={`视频进度 ${Math.round(part.videoJob.progress)}%`}
-            >
-              <span
-                style={{
-                  width: `${Math.max(0, Math.min(100, part.videoJob.progress))}%`
-                }}
-              />
-            </div>
+            {videoPreviewUrl ? (
+              <div className="tool-video-preview">
+                <video
+                  className="tool-video-player"
+                  controls
+                  playsInline
+                  preload="metadata"
+                  src={videoPreviewUrl}
+                >
+                  当前系统不支持内嵌视频播放。
+                </video>
+              </div>
+            ) : (
+              <div
+                className="tool-progress"
+                aria-label={`视频进度 ${Math.round(part.videoJob.progress)}%`}
+              >
+                <span
+                  style={{
+                    width: `${Math.max(0, Math.min(100, part.videoJob.progress))}%`
+                  }}
+                />
+              </div>
+            )}
             <div className="tool-video-meta">
               <span>{Math.round(part.videoJob.progress)}%</span>
               {part.videoJob.error && (

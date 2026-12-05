@@ -35,6 +35,7 @@ import {
 } from '@shared/defaults'
 import type { HuiDatabase, SkillRecord } from '../db/database'
 import type { ToolSpec } from '../tools/types'
+import { abortError, terminateProcessTree } from '../runtime/process'
 
 const SKILL_FILENAME = 'SKILL.md'
 const MAX_SKILL_FILE_BYTES = 256 * 1024
@@ -312,9 +313,14 @@ async function runProcess(
     timeoutMs: number
     env?: NodeJS.ProcessEnv
     maxOutputChars?: number
+    signal?: AbortSignal
   }
 ): Promise<ProcessResult> {
   return new Promise((resolvePromise, reject) => {
+    if (options.signal?.aborted) {
+      reject(abortError())
+      return
+    }
     const child = spawn(file, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
@@ -326,6 +332,7 @@ async function runProcess(
     let stderr = ''
     let settled = false
     let timedOut = false
+    let abortListener: (() => void) | null = null
     const outputLimit = options.maxOutputChars ?? MAX_COMMAND_OUTPUT
     const append = (current: string, chunk: Buffer): string => {
       const next = current + chunk.toString('utf8')
@@ -335,15 +342,23 @@ async function runProcess(
     }
     const timer = setTimeout(() => {
       timedOut = true
-      if (child.pid && process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-          windowsHide: true,
-          stdio: 'ignore'
-        })
-      } else {
-        child.kill()
-      }
+      terminateProcessTree(child)
     }, options.timeoutMs)
+
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      if (abortListener && options.signal) {
+        options.signal.removeEventListener('abort', abortListener)
+      }
+    }
+    abortListener = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      terminateProcessTree(child)
+      reject(abortError())
+    }
+    options.signal?.addEventListener('abort', abortListener, { once: true })
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout = append(stdout, chunk)
@@ -354,13 +369,13 @@ async function runProcess(
     child.on('error', (error) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       reject(error)
     })
     child.on('close', (code) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       if (timedOut) {
         reject(
           new Error(
@@ -729,7 +744,8 @@ export class SkillManager {
   private async runScript(
     name: string,
     requestedPath: string,
-    rawArgs: unknown
+    rawArgs: unknown,
+    signal?: AbortSignal
   ): Promise<string> {
     const skill = this.requireReady(name)
     const normalizedPath = normalizeRelativePath(requestedPath)
@@ -791,9 +807,11 @@ export class SkillManager {
           ...process.env,
           PYTHONIOENCODING: 'utf-8',
           NO_COLOR: '1'
-        }
+        },
+        signal
       })
     } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error
       throw new Error(
         `无法执行技能脚本 ${normalizedPath}：${describeError(error)}`,
         { cause: error }
@@ -960,12 +978,13 @@ export class SkillManager {
           'path'
         )}${args.length ? ` ${args.join(' ').slice(0, 200)}` : ''}`
       },
-      execute: async (input) => {
+      execute: async (input, context) => {
         const value = inputObject(input)
         return this.runScript(
           requiredText(value, 'name'),
           requiredText(value, 'path'),
-          value.args
+          value.args,
+          context?.signal
         )
       }
     }

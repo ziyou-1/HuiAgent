@@ -3,6 +3,8 @@ import type {
   VideoJobStatus
 } from '@shared/contracts'
 
+export type { CutSpeechCatalog } from '@shared/contracts'
+
 export interface CutCostItem {
   item: string
   qty: number

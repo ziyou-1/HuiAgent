@@ -4,6 +4,7 @@ import type {
   PermissionMode,
   ToolAttachment,
   ToolSource,
+  UserQuestion,
   VideoJobView
 } from '@shared/contracts'
 
@@ -23,6 +24,7 @@ export interface ToolExecutionContext {
   permissionMode?: PermissionMode
   approved?: boolean
   onDelegation?: (delegation: DelegationRef) => void
+  onQuestion?: (question: UserQuestion) => Promise<string | null>
 }
 
 export interface ToolSpec {

@@ -12,12 +12,17 @@ const REPEAT_EXEMPT_TOOLS = new Set([
   'computer_observe',
   'cut_list_assets',
   'cut_list_jobs',
+  'cut_list_voices',
   'cut_query_job',
   'cut_service_status',
   'job_list',
   'job_output',
   'terminal_list',
-  'terminal_read'
+  'terminal_read',
+  'trendlume_get_job',
+  'trendlume_get_task',
+  'trendlume_list_projects',
+  'trendlume_status'
 ])
 
 interface ToolOutcome {

@@ -3,13 +3,23 @@ import {
   Check,
   ChevronDown,
   Clock3,
+  FileText,
+  Film,
+  Globe,
+  Image as ImageIcon,
   LoaderCircle,
+  Monitor,
+  Search,
   ShieldAlert,
+  Terminal,
+  Wrench,
   X
 } from 'lucide-react'
-import { useState } from 'react'
 import type { ToolPart } from '@shared/contracts'
-import { summarizeActivity } from '@shared/activity'
+import {
+  groupActivityParts,
+  type ActivityGroup
+} from '@shared/activity'
 import { formatJson } from '../lib/format'
 import { LinkifiedText } from './LinkifiedText'
 import {
@@ -31,7 +41,72 @@ function ActivityStatusIcon({
   return <Clock3 size={14} />
 }
 
-function ActivityItem({ part }: { part: ToolPart }): React.JSX.Element {
+function GroupIcon({
+  category
+}: {
+  category: string
+}): React.JSX.Element {
+  if (category === 'images') return <ImageIcon size={14} />
+  if (category === 'execute' || category === 'terminal') {
+    return <Terminal size={14} />
+  }
+  if (category === 'read' || category === 'write') {
+    return <FileText size={14} />
+  }
+  if (category === 'search') return <Search size={14} />
+  if (
+    category === 'web' ||
+    category === 'network' ||
+    category === 'browser'
+  ) {
+    return <Globe size={14} />
+  }
+  if (category === 'video') return <Film size={14} />
+  if (category === 'computer') return <Monitor size={14} />
+  return <Wrench size={14} />
+}
+
+function groupLabel(group: ActivityGroup): string {
+  const count = group.parts.length
+  if (group.category === 'images') {
+    return count === 1 ? '查看了一张图片' : `查看了 ${count} 张图片`
+  }
+  if (group.category === 'execute') {
+    return count === 1 ? '运行了命令' : `运行了 ${count} 条命令`
+  }
+  if (group.category === 'read') {
+    return count === 1 ? '读取了文件' : `读取了 ${count} 个文件`
+  }
+  if (group.category === 'write') {
+    return count === 1 ? '编辑了文件' : `编辑了 ${count} 个文件`
+  }
+  if (group.category === 'video') {
+    return count === 1 ? '处理了视频' : `处理了 ${count} 项视频任务`
+  }
+  return count === 1 ? group.label : `${group.label} ${count} 项`
+}
+
+function commandPreview(group: ActivityGroup): string {
+  if (group.category !== 'execute' && group.category !== 'terminal') return ''
+  return group.parts
+    .map((part) => {
+      const input = part.input as Record<string, unknown>
+      return (
+        part.summary ||
+        (typeof input.command === 'string' ? input.command : '') ||
+        part.displayName
+      )
+    })
+    .join(' · ')
+}
+
+function ActivityItem({
+  part,
+  showAttachments = true
+}: {
+  part: ToolPart
+  showAttachments?: boolean
+}): React.JSX.Element {
   return (
     <details className={`activity-item activity-item-${part.status}`}>
       <summary className="activity-item-head">
@@ -60,7 +135,7 @@ function ActivityItem({ part }: { part: ToolPart }): React.JSX.Element {
             </span>
           )}
         </div>
-        {part.attachments && part.attachments.length > 0 && (
+        {showAttachments && part.attachments && part.attachments.length > 0 && (
           <ToolAttachments
             toolCallId={part.toolCallId}
             attachments={part.attachments}
@@ -83,42 +158,75 @@ function ActivityItem({ part }: { part: ToolPart }): React.JSX.Element {
   )
 }
 
+function ActivityGroupView({
+  group
+}: {
+  group: ActivityGroup
+}): React.JSX.Element {
+  const attachments = group.parts.flatMap((part) => part.attachments ?? [])
+  const command = commandPreview(group)
+  return (
+    <details
+      className={`activity-group activity-group-${group.category} tool-${group.status}`}
+      open={group.hasImages || undefined}
+    >
+      <summary className="activity-group-head">
+        <span className="activity-group-icon">
+          <GroupIcon category={group.category} />
+        </span>
+        <span className="activity-group-label">{groupLabel(group)}</span>
+        {command && (
+          <code className="activity-group-command" title={command}>
+            {command}
+          </code>
+        )}
+        <span className="activity-group-status">
+          <ActivityStatusIcon status={group.status} />
+          {group.status !== 'completed' && (
+            <span>
+              {toolStatusLabel({
+                status: group.status,
+                awaitingApproval: false
+              })}
+            </span>
+          )}
+        </span>
+        <ChevronDown size={13} className="activity-group-chevron" />
+      </summary>
+      <div className="activity-group-body">
+        {group.hasImages && attachments.length > 0 && (
+          <ToolAttachments
+            toolCallId={group.key}
+            attachments={attachments}
+            compact
+          />
+        )}
+        <div className="activity-group-items">
+          {group.parts.map((part) => (
+            <ActivityItem
+              key={part.toolCallId}
+              part={part}
+              showAttachments={!group.hasImages}
+            />
+          ))}
+        </div>
+      </div>
+    </details>
+  )
+}
+
 export function ToolActivity({
   parts
 }: {
   parts: ToolPart[]
 }): React.JSX.Element | null {
-  const [expanded, setExpanded] = useState(false)
   if (parts.length === 0) return null
-  const summary = summarizeActivity(parts)
-
+  const groups = groupActivityParts(parts)
   return (
-    <div className={`tool-activity tool-activity-${summary.status}`}>
-      <button
-        type="button"
-        className="activity-summary"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((current) => !current)}
-      >
-        <span className="activity-summary-icon">
-          <ActivityStatusIcon status={summary.status} />
-        </span>
-        <span className="activity-summary-text" title={summary.text}>
-          {summary.text}
-        </span>
-        <span className="activity-summary-count">{summary.count} 项</span>
-        <ChevronDown
-          size={14}
-          className={`activity-summary-chevron ${expanded ? 'expanded' : ''}`}
-        />
-      </button>
-      {expanded && (
-        <div className="activity-list">
-          {parts.map((part) => (
-            <ActivityItem key={part.toolCallId} part={part} />
-          ))}
-        </div>
-      )}
+    <div className="tool-activity">
+      {groups.map((group) => (
+        <ActivityGroupView key={group.key} group={group} />
+      ))}
     </div>
   )
 }

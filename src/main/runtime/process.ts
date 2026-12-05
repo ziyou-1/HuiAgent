@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 
 export interface ProcessResult {
   code: number | null
@@ -13,6 +13,26 @@ export interface ProcessOptions {
   maxOutputChars?: number
   env?: NodeJS.ProcessEnv
   input?: string
+  signal?: AbortSignal
+}
+
+export function abortError(): DOMException {
+  return new DOMException('操作已取消', 'AbortError')
+}
+
+export function terminateProcessTree(child: ChildProcess): void {
+  if (!child.pid) {
+    child.kill()
+    return
+  }
+  if (process.platform === 'win32') {
+    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore'
+    })
+    return
+  }
+  child.kill()
 }
 
 export async function runProcess(
@@ -24,6 +44,10 @@ export async function runProcess(
   const maxOutputChars = options.maxOutputChars ?? 50 * 1024
 
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(abortError())
+      return
+    }
     const child = spawn(command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
@@ -33,6 +57,7 @@ export async function runProcess(
     let stdout = ''
     let stderr = ''
     let settled = false
+    let abortListener: (() => void) | null = null
 
     const append = (current: string, chunk: Buffer): string => {
       const next = current + chunk.toString('utf8')
@@ -40,15 +65,23 @@ export async function runProcess(
     }
     const timer = setTimeout(() => {
       if (settled) return
-      if (child.pid) {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-          windowsHide: true,
-          stdio: 'ignore'
-        })
-      } else {
-        child.kill()
-      }
+      terminateProcessTree(child)
     }, timeoutMs)
+
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      if (abortListener && options.signal) {
+        options.signal.removeEventListener('abort', abortListener)
+      }
+    }
+    abortListener = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      terminateProcessTree(child)
+      reject(abortError())
+    }
+    options.signal?.addEventListener('abort', abortListener, { once: true })
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout = append(stdout, chunk)
@@ -59,13 +92,13 @@ export async function runProcess(
     child.on('error', (error) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       reject(error)
     })
     child.on('close', (code) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       resolve({
         code,
         stdout,

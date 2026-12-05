@@ -17,6 +17,7 @@ interface PendingWait {
 
 interface ManagedTerminal {
   info: TerminalSessionInfo
+  ownerSessionId: string
   buffer: string
   baseOffset: number
   pty: IPty | null
@@ -24,6 +25,10 @@ interface ManagedTerminal {
   waiters: Set<PendingWait>
   logPath: string
   log: ReturnType<typeof createWriteStream>
+}
+
+interface StoredTerminalInfo extends TerminalSessionInfo {
+  ownerSessionId?: string
 }
 
 const MAX_BUFFER_CHARS = 2 * 1024 * 1024
@@ -50,6 +55,17 @@ function loadPty(): typeof import('node-pty') | null {
 
 export class TerminalManager {
   private readonly sessions = new Map<string, ManagedTerminal>()
+  private readonly lastOpenByOwner = new Map<
+    string,
+    {
+      cwd: string
+      shell: string
+      cols: number
+      rows: number
+      mode: 'pty' | 'pipe'
+    }
+  >()
+  private readonly redirects = new Map<string, string>()
   private readonly pty = loadPty()
 
   constructor(private readonly root: string) {}
@@ -59,15 +75,17 @@ export class TerminalManager {
     const index = join(this.root, 'sessions.json')
     if (!existsSync(index)) return
     try {
-      const rows = JSON.parse(await readFile(index, 'utf8')) as TerminalSessionInfo[]
+      const rows = JSON.parse(await readFile(index, 'utf8')) as StoredTerminalInfo[]
       for (const info of rows.slice(0, 100)) {
         if (info.status === 'running') {
+          const { ownerSessionId, ...terminalInfo } = info
           this.sessions.set(info.id, {
             info: {
-              ...info,
+              ...terminalInfo,
               status: 'interrupted',
               pid: 0
             },
+            ownerSessionId: ownerSessionId ?? '',
             buffer: '',
             baseOffset: 0,
             pty: null,
@@ -92,8 +110,21 @@ export class TerminalManager {
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
   }
 
-  output(id: string, cursor = 0): { output: string; cursor: number } {
-    const session = this.sessions.get(id)
+  listForSession(ownerSessionId: string): TerminalSessionInfo[] {
+    return [...this.sessions.values()]
+      .filter((item) => item.ownerSessionId === ownerSessionId)
+      .map((item) => ({ ...item.info }))
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+  }
+
+  output(
+    id: string,
+    cursor = 0,
+    ownerSessionId?: string
+  ): { output: string; cursor: number } {
+    const session = ownerSessionId
+      ? this.requireOwned(id, ownerSessionId)
+      : this.sessions.get(id)
     if (!session) throw new Error('终端会话不存在')
     const start = Math.max(session.baseOffset, Math.min(cursor, session.baseOffset + session.buffer.length))
     const offset = start - session.baseOffset
@@ -104,8 +135,10 @@ export class TerminalManager {
     }
   }
 
-  async terminate(id: string): Promise<void> {
-    const session = this.sessions.get(id)
+  async terminate(id: string, ownerSessionId?: string): Promise<void> {
+    const session = ownerSessionId
+      ? this.requireOwned(id, ownerSessionId)
+      : this.sessions.get(id)
     if (!session) throw new Error('终端会话不存在')
     this.kill(session)
   }
@@ -118,7 +151,11 @@ export class TerminalManager {
     await this.persist().catch(() => undefined)
   }
 
-  getTools(workspacePath: string | null, permissionMode: PermissionMode): ToolSpec[] {
+  getTools(
+    workspacePath: string | null,
+    permissionMode: PermissionMode,
+    ownerSessionId = ''
+  ): ToolSpec[] {
     const fullAccess = permissionMode === 'full'
     const resolveCwd = async (
       value: string,
@@ -167,18 +204,22 @@ export class TerminalManager {
         required: ['id'],
         additionalProperties: false
       },
-      execute: async (input) => {
+      execute: async (input, context) => {
         const value = inputObject(input)
         const id = str(value.id)
         const cursor = Number(value.cursor ?? 0)
-        const session = this.sessions.get(id)
+        const session = this.requireOwned(id, ownerSessionId)
         if (session?.info.status === 'running') {
-          const current = this.output(id, cursor)
+          const current = this.output(id, cursor, ownerSessionId)
           if (current.output.length === 0) {
-            await this.waitForOutput(session, Number(value.waitMs ?? 0))
+            await this.waitForOutput(
+              session,
+              Number(value.waitMs ?? 0),
+              context?.signal
+            )
           }
         }
-        const result = this.output(id, cursor)
+        const result = this.output(id, cursor, ownerSessionId)
         return JSON.stringify(result, null, 2)
       }
     })
@@ -219,7 +260,7 @@ export class TerminalManager {
             ((await commandExists('pwsh')) ? 'pwsh.exe' : 'powershell.exe')
           const requested = str(value.mode, 'auto')
           return JSON.stringify(
-            this.open({
+            this.open(ownerSessionId, {
               name: '交互终端',
               cwd,
               shell,
@@ -245,7 +286,8 @@ export class TerminalManager {
         name: 'terminal_write',
         accessKey: 'terminal:write',
         displayName: '写入终端',
-        description: '向持久终端发送原始键盘输入或命令，末尾请按需包含换行。',
+        description:
+          '向持久终端发送原始键盘输入或命令，末尾请按需包含换行。终端 ID 只在本次应用运行期间有效；传入已失效的 ID 时会自动重开终端并返回新的 id。',
         source: 'terminal',
         risk: 'execute',
         approval: 'always',
@@ -264,10 +306,42 @@ export class TerminalManager {
         },
         execute: async (input) => {
           const value = inputObject(input)
-          const session = this.requireRunning(str(value.id))
+          const requestedId = str(value.id)
           const data = str(value.data)
+          let session: ManagedTerminal
+          let reopened = false
+          try {
+            session = this.requireOwnedRunning(requestedId, ownerSessionId)
+          } catch (error) {
+            if (!this.canRecoverTerminal(requestedId, ownerSessionId)) throw error
+            const recovered = await this.reopenTerminal(
+              ownerSessionId,
+              workspacePath
+            )
+            this.redirects.set(
+              this.redirectKey(ownerSessionId, requestedId),
+              recovered.id
+            )
+            this.trimRedirects()
+            session = this.requireOwnedRunning(recovered.id, ownerSessionId)
+            reopened = true
+          }
           if (session.pty) session.pty.write(data)
           else session.child?.stdin.write(data)
+          if (reopened) {
+            return JSON.stringify(
+              {
+                id: session.info.id,
+                reopened: true,
+                written: data.length,
+                message:
+                  `旧终端 ${requestedId} 已失效，已自动重开并在新终端执行。` +
+                  `后续 terminal_read / terminal_write 必须使用 id=${session.info.id}。`
+              },
+              null,
+              2
+            )
+          }
           return `已写入 ${data.length} 个字符`
         }
       },
@@ -297,7 +371,7 @@ export class TerminalManager {
         },
         execute: async (input) => {
           const value = inputObject(input)
-          const session = this.requireRunning(str(value.id))
+          const session = this.requireOwnedRunning(str(value.id), ownerSessionId)
           if (!session.pty) return '当前为管道模式，不支持调整 TTY 尺寸'
           session.pty.resize(Number(value.cols), Number(value.rows))
           return '终端尺寸已更新'
@@ -310,7 +384,7 @@ export class TerminalManager {
         description: '终止并关闭指定终端会话。',
         source: 'terminal',
         risk: 'execute',
-        approval: 'never',
+        approval: 'always',
         inputSchema: {
           type: 'object',
           properties: { id: { type: 'string' } },
@@ -318,7 +392,7 @@ export class TerminalManager {
           additionalProperties: false
         },
         execute: async (input) => {
-          this.terminate(str(inputObject(input).id))
+          await this.terminate(str(inputObject(input).id), ownerSessionId)
           return '终端已终止'
         }
       },
@@ -326,7 +400,7 @@ export class TerminalManager {
         name: 'terminal_list',
         accessKey: 'terminal:list',
         displayName: '列出终端',
-        description: '列出当前应用中的所有终端和后台任务。',
+        description: '列出当前会话中的终端和后台任务。',
         source: 'terminal',
         risk: 'read',
         approval: 'never',
@@ -335,7 +409,8 @@ export class TerminalManager {
           properties: {},
           additionalProperties: false
         },
-        execute: async () => JSON.stringify(this.list(), null, 2)
+        execute: async () =>
+          JSON.stringify(this.listForSession(ownerSessionId), null, 2)
       },
       {
         name: 'job_start',
@@ -369,7 +444,7 @@ export class TerminalManager {
             ? value.args.filter((item): item is string => typeof item === 'string')
             : []
           return JSON.stringify(
-            this.startPipeJob({
+            this.startPipeJob(ownerSessionId, {
               name: command,
               command,
               args,
@@ -393,7 +468,7 @@ export class TerminalManager {
         description: '终止指定后台任务。',
         source: 'terminal',
         risk: 'execute',
-        approval: 'never',
+        approval: 'always',
         inputSchema: {
           type: 'object',
           properties: { id: { type: 'string' } },
@@ -401,7 +476,7 @@ export class TerminalManager {
           additionalProperties: false
         },
         execute: async (input) => {
-          this.terminate(str(inputObject(input).id))
+          await this.terminate(str(inputObject(input).id), ownerSessionId)
           return '后台任务已终止'
         }
       },
@@ -409,7 +484,7 @@ export class TerminalManager {
         name: 'job_list',
         accessKey: 'job:list',
         displayName: '列出后台任务',
-        description: '列出当前终端和后台任务。',
+        description: '列出当前会话的终端和后台任务。',
         source: 'terminal',
         risk: 'read',
         approval: 'never',
@@ -418,12 +493,13 @@ export class TerminalManager {
           properties: {},
           additionalProperties: false
         },
-        execute: async () => JSON.stringify(this.list(), null, 2)
+        execute: async () =>
+          JSON.stringify(this.listForSession(ownerSessionId), null, 2)
       }
     ]
   }
 
-  private open(input: {
+  private open(ownerSessionId: string, input: {
     name: string
     cwd: string
     shell: string
@@ -431,6 +507,13 @@ export class TerminalManager {
     rows: number
     mode: 'pty' | 'pipe'
   }): TerminalSessionInfo {
+    this.lastOpenByOwner.set(ownerSessionId, {
+      cwd: input.cwd,
+      shell: input.shell,
+      cols: input.cols,
+      rows: input.rows,
+      mode: input.mode
+    })
     if (input.mode === 'pty' && this.pty) {
       const id = randomUUID()
       const pty = this.pty.spawn(input.shell, [], {
@@ -442,6 +525,7 @@ export class TerminalManager {
       })
       const session = this.createSession({
         id,
+        ownerSessionId,
         name: input.name,
         mode: 'pty',
         cwd: input.cwd,
@@ -463,10 +547,16 @@ export class TerminalManager {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe']
     })
-    return this.attachPipe(input.name, input.shell, input.cwd, child)
+    return this.attachPipe(
+      ownerSessionId,
+      input.name,
+      input.shell,
+      input.cwd,
+      child
+    )
   }
 
-  private startPipeJob(input: {
+  private startPipeJob(ownerSessionId: string, input: {
     name: string
     command: string
     args: string[]
@@ -478,10 +568,17 @@ export class TerminalManager {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe']
     })
-    return this.attachPipe(input.name, input.command, input.cwd, child)
+    return this.attachPipe(
+      ownerSessionId,
+      input.name,
+      input.command,
+      input.cwd,
+      child
+    )
   }
 
   private attachPipe(
+    ownerSessionId: string,
     name: string,
     shell: string,
     cwd: string,
@@ -489,6 +586,7 @@ export class TerminalManager {
   ): TerminalSessionInfo {
     const session = this.createSession({
       id: randomUUID(),
+      ownerSessionId,
       name,
       mode: 'pipe',
       cwd,
@@ -505,6 +603,7 @@ export class TerminalManager {
 
   private createSession(input: {
     id: string
+    ownerSessionId: string
     name: string
     mode: 'pty' | 'pipe'
     cwd: string
@@ -513,14 +612,16 @@ export class TerminalManager {
   }): ManagedTerminal {
     const now = new Date().toISOString()
     const logPath = join(this.root, `${input.id}.log`)
+    const { ownerSessionId, ...infoInput } = input
     const session: ManagedTerminal = {
       info: {
-        ...input,
+        ...infoInput,
         status: 'running',
         createdAt: now,
         lastOutputAt: null,
         exitCode: null
       },
+      ownerSessionId,
       buffer: '',
       baseOffset: 0,
       pty: null,
@@ -580,34 +681,116 @@ export class TerminalManager {
     void this.persist()
   }
 
-  private requireRunning(id: string): ManagedTerminal {
-    const session = this.sessions.get(id)
-    if (!session) throw new Error('终端会话不存在')
-    if (session.info.status !== 'running') throw new Error('终端会话已结束')
+  private requireOwned(id: string, ownerSessionId: string): ManagedTerminal {
+    const resolvedId =
+      this.redirects.get(this.redirectKey(ownerSessionId, id)) ?? id
+    const session = this.sessions.get(resolvedId)
+    if (!session) {
+      throw new Error(
+        `终端会话不存在或已失效：${id}。终端 ID 只在当前 HuiAgent 运行期间有效，请调用 terminal_open 获取新终端。`
+      )
+    }
+    if (session.ownerSessionId !== ownerSessionId) {
+      throw new Error(`终端会话不属于当前会话：${id}`)
+    }
     return session
+  }
+
+  private requireOwnedRunning(id: string, ownerSessionId: string): ManagedTerminal {
+    const session = this.requireOwned(id, ownerSessionId)
+    if (session.info.status !== 'running') {
+      throw new Error(
+        `终端会话已结束：${id}。终端 ID 只在当前 HuiAgent 运行期间有效，请调用 terminal_open 获取新终端。`
+      )
+    }
+    return session
+  }
+
+  private canRecoverTerminal(id: string, ownerSessionId: string): boolean {
+    const resolvedId =
+      this.redirects.get(this.redirectKey(ownerSessionId, id)) ?? id
+    const session = this.sessions.get(resolvedId)
+    return !session || session.ownerSessionId === ownerSessionId
+  }
+
+  private async reopenTerminal(
+    ownerSessionId: string,
+    workspacePath: string | null
+  ): Promise<TerminalSessionInfo> {
+    const previous = this.lastOpenByOwner.get(ownerSessionId)
+    const cwd =
+      previous?.cwd ??
+      workspacePath ??
+      process.env.USERPROFILE ??
+      process.cwd()
+    const shell =
+      previous?.shell ??
+      ((await commandExists('pwsh')) ? 'pwsh.exe' : 'powershell.exe')
+    return this.open(ownerSessionId, {
+      name: '交互终端（自动恢复）',
+      cwd,
+      shell,
+      cols: previous?.cols ?? 120,
+      rows: previous?.rows ?? 30,
+      mode: previous?.mode ?? (this.pty ? 'pty' : 'pipe')
+    })
+  }
+
+  private redirectKey(ownerSessionId: string, id: string): string {
+    return `${ownerSessionId}:${id}`
+  }
+
+  private trimRedirects(): void {
+    while (this.redirects.size > 200) {
+      const oldest = this.redirects.keys().next().value
+      if (typeof oldest !== 'string') break
+      this.redirects.delete(oldest)
+    }
   }
 
   private async persist(): Promise<void> {
     await mkdir(this.root, { recursive: true })
     await writeFile(
       join(this.root, 'sessions.json'),
-      JSON.stringify(this.list(), null, 2),
+      JSON.stringify(
+        [...this.sessions.values()].map((session) => ({
+          ...session.info,
+          ownerSessionId: session.ownerSessionId
+        })),
+        null,
+        2
+      ),
       'utf8'
     )
   }
 
   // Retained for future cursor waits without forced polling at the tool layer.
-  private async waitForOutput(session: ManagedTerminal, ms: number): Promise<void> {
+  private async waitForOutput(
+    session: ManagedTerminal,
+    ms: number,
+    signal?: AbortSignal
+  ): Promise<void> {
     if (ms <= 0) return
-    await new Promise<void>((resolve) => {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const finish = (error?: Error): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(waiter.timer)
+        session.waiters.delete(waiter)
+        signal?.removeEventListener('abort', onAbort)
+        if (error) reject(error)
+        else resolve()
+      }
+      const onAbort = (): void =>
+        finish(new DOMException('Aborted', 'AbortError'))
       const waiter: PendingWait = {
-        resolve,
-        timer: setTimeout(() => {
-          session.waiters.delete(waiter)
-          resolve()
-        }, ms)
+        resolve: () => finish(),
+        timer: setTimeout(() => finish(), ms)
       }
       session.waiters.add(waiter)
+      signal?.addEventListener('abort', onAbort, { once: true })
     })
   }
 }

@@ -1,6 +1,9 @@
+import { randomBytes } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
+import sharp from 'sharp'
 import type { ChatMessage, Session } from '../../src/shared/contracts'
 import { ApprovalManager } from '../../src/main/agent/approval-manager'
+import { QuestionManager } from '../../src/main/agent/question-manager'
 import { buildSystemPrompt } from '../../src/main/agent/context-builder'
 import { toModelMessages } from '../../src/main/agent/model-messages'
 import { isToolAllowed } from '../../src/main/agent/tool-access'
@@ -46,6 +49,24 @@ describe('agent helpers', () => {
     expect(() => approvals.resolve('run-1', 'call-1', 'allow')).toThrow('审批请求已失效')
   })
 
+  it('resolves a user question exactly once and cancels with a run', async () => {
+    const questions = new QuestionManager()
+    const pending = questions.request('run-1', 'call-1', {
+      question: '选择方案？'
+    })
+    questions.resolve('run-1', 'call-1', '方案 A')
+    await expect(pending).resolves.toBe('方案 A')
+    expect(() => questions.resolve('run-1', 'call-1', '方案 B')).toThrow(
+      '问题已失效'
+    )
+
+    const cancelled = questions.request('run-2', 'call-2', {
+      question: '继续吗？'
+    })
+    questions.cancelRun('run-2')
+    await expect(cancelled).resolves.toBeNull()
+  })
+
   it('sends at most the two newest screenshots as multimodal tool results', async () => {
     const screenshot = (data: string): NonNullable<ChatMessage['parts'][number] & object> => ({
       type: 'tool',
@@ -85,6 +106,105 @@ describe('agent helpers', () => {
     expect(JSON.stringify(content)).toContain('"data":"middle"')
     expect(JSON.stringify(content)).toContain('"data":"new"')
     expect(JSON.stringify(content)).not.toContain('"data":"old"')
+  })
+
+  it('omits oversized inline screenshots before they overflow the model context', async () => {
+    const huge = 'x'.repeat(200_001)
+    const message: ChatMessage = {
+      id: 'a3',
+      sessionId: 's1',
+      role: 'assistant',
+      content: '',
+      createdAt: new Date().toISOString(),
+      parts: [
+        {
+          type: 'tool',
+          toolCallId: 'call-huge-image',
+          toolName: 'read_image',
+          displayName: '读取图片',
+          source: 'image',
+          risk: 'read',
+          input: { path: 'frame.png' },
+          status: 'completed',
+          output: '已读取图片',
+          attachments: [
+            {
+              type: 'image',
+              mimeType: 'image/png',
+              data: huge,
+              width: 1080,
+              height: 1920
+            }
+          ]
+        }
+      ]
+    }
+    const converted = await toModelMessages([message])
+    const serialized = JSON.stringify(converted)
+
+    expect(serialized).toContain('已读取图片')
+    expect(serialized).toContain('已省略 1 张无法压缩的图片附件')
+    expect(serialized).not.toContain(huge.slice(0, 1_000))
+  })
+
+  it('compresses valid oversized screenshots so the model can still inspect them', async () => {
+    const width = 1200
+    const height = 900
+    const png = await sharp(randomBytes(width * height * 3), {
+      raw: { width, height, channels: 3 }
+    })
+      .png()
+      .toBuffer()
+    const data = png.toString('base64')
+    expect(data.length).toBeGreaterThan(200_000)
+    const message: ChatMessage = {
+      id: 'a4',
+      sessionId: 's1',
+      role: 'assistant',
+      content: '',
+      createdAt: new Date().toISOString(),
+      parts: [
+        {
+          type: 'tool',
+          toolCallId: 'call-large-valid-image',
+          toolName: 'read_image',
+          displayName: '读取图片',
+          source: 'image',
+          risk: 'read',
+          input: { path: 'frame.png' },
+          status: 'completed',
+          output: '已读取图片',
+          attachments: [
+            {
+              type: 'image',
+              mimeType: 'image/png',
+              data,
+              width,
+              height
+            }
+          ]
+        }
+      ]
+    }
+    const converted = await toModelMessages([message])
+    const toolMessage = converted.find((item) => item.role === 'tool')
+    const content = toolMessage?.content as Array<{
+      output?: {
+        type?: string
+        value?: Array<{
+          type?: string
+          mediaType?: string
+          data?: { data?: string }
+        }>
+      }
+    }>
+    const image = content
+      .flatMap((item) => item.output?.value ?? [])
+      .find((item) => item.type === 'file')
+
+    expect(image?.mediaType).toBe('image/jpeg')
+    expect(image?.data?.data?.length).toBeLessThan(data.length)
+    expect(JSON.stringify(converted)).not.toContain(data.slice(0, 1_000))
   })
 
   it('inlines attachment text and omits attachment parts from assistant tool calls', async () => {
@@ -211,6 +331,8 @@ describe('agent helpers', () => {
       summaryCursor: 0,
       model: null,
       workspacePath: null,
+      videoProfile: null,
+      trendlumeProfile: null,
       permissionMode: 'ask',
       goal: null,
       planMode: false,
@@ -225,6 +347,9 @@ describe('agent helpers', () => {
       runStep: 0,
       runStartedAt: null,
       runFinishedAt: null,
+      pinnedAt: null,
+      unread: false,
+      archivedAt: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     }
@@ -244,11 +369,23 @@ describe('agent helpers', () => {
       isDelegated: true,
       canDelegate: false
     })
+    const limited = buildSystemPrompt({
+      ...base,
+      agentName: '旧 Agent',
+      systemPrompt: '单次运行最多执行 12 个工具步骤，达到后必须停止。',
+      isRoot: false,
+      isDelegated: false,
+      canDelegate: false
+    })
     expect(root).toContain('delegate_to_agent')
     expect(root).not.toContain('你当前由 HuiAgent 根 Agent 委派')
     expect(root).toContain('不得声称“上下文丢失”')
     expect(root).toContain('同一批电脑动作中')
+    expect(root).toContain('执行策略（最高优先级）')
     expect(child).toContain('你当前由 HuiAgent 根 Agent 委派')
     expect(child).not.toContain('可以调用 delegate_to_agent')
+    expect(child).toContain('执行策略（最高优先级）')
+    expect(limited).toContain('自动失效')
+    expect(limited).toContain('不得以达到步数或调用次数为由停止')
   })
 })

@@ -57,6 +57,7 @@ export class VideoServiceManager {
   private logStream: WriteStream | null = null
   private lastActivityAt = Date.now()
   private startPromise: Promise<VideoServiceStatus> | null = null
+  private refreshPromise: Promise<VideoServiceStatus> | null = null
   private stopping = false
   private idleTimer: NodeJS.Timeout | null = null
   private readonly listeners = new Set<(status: VideoServiceStatus) => void>()
@@ -148,6 +149,41 @@ export class VideoServiceManager {
       lastError: this.lastError,
       logPath: this.logPath
     }
+  }
+
+  /**
+   * Re-probe a running service so long-lived sessions do not keep reporting
+   * the readiness snapshot taken at process startup.
+   */
+  async refreshStatus(): Promise<VideoServiceStatus> {
+    if (this.phase !== 'running') return this.status()
+    if (this.refreshPromise) return this.refreshPromise
+    this.refreshPromise = (async () => {
+      try {
+        await this.probeCutHealth()
+        const ready = await this.probeReady()
+        const nextError = ready
+          ? null
+          : 'Autovideo 已启动，但 /ready 未通过。请检查 Redis、ComfyUI 或媒体依赖。'
+        if (this.ready !== ready || this.lastError !== nextError) {
+          this.ready = ready
+          this.lastError = nextError
+          this.emitStatus()
+        }
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : String(error)
+        if (this.ready || this.lastError !== message) {
+          this.ready = false
+          this.lastError = message
+          this.emitStatus()
+        }
+      }
+      return this.status()
+    })().finally(() => {
+      this.refreshPromise = null
+    })
+    return this.refreshPromise
   }
 
   hasActiveJobs(): boolean {

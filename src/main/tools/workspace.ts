@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { access, realpath, stat } from 'node:fs/promises'
+import { access, lstat, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
@@ -20,6 +20,16 @@ async function nearestExisting(path: string): Promise<string> {
       current = parent
     }
   }
+}
+
+async function realpathIfExists(path: string): Promise<string | null> {
+  try {
+    await lstat(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+  return realpath(path)
 }
 
 export async function resolveInsideWorkspace(
@@ -71,16 +81,24 @@ export async function resolveToolPath(
   if (!workspacePath) throw new Error('请先在设置中选择工作区')
   const root = await realpath(workspacePath)
   const target = isAbsolute(userPath) ? resolve(userPath) : resolve(root, userPath)
-  const existing = await nearestExisting(
-    options.forWrite ? dirname(target) : target
-  )
-  const actualExisting = await realpath(existing)
-  const remainder = relative(existing, target)
-  const effectiveTarget = resolve(actualExisting, remainder)
-  const external =
-    !isInside(root, target) ||
-    !isInside(root, actualExisting) ||
-    !isInside(root, effectiveTarget)
+  const resolvedTarget = await realpathIfExists(target)
+  let effectiveTarget: string
+  let external: boolean
+  if (resolvedTarget) {
+    effectiveTarget = resolvedTarget
+    external = !isInside(root, target) || !isInside(root, resolvedTarget)
+  } else {
+    const existing = await nearestExisting(
+      options.forWrite ? dirname(target) : target
+    )
+    const actualExisting = await realpath(existing)
+    const remainder = relative(existing, target)
+    effectiveTarget = resolve(actualExisting, remainder)
+    external =
+      !isInside(root, target) ||
+      !isInside(root, actualExisting) ||
+      !isInside(root, effectiveTarget)
+  }
   if (external && !options.allowExternal) {
     throw new Error('路径超出当前工作区，操作已拒绝')
   }

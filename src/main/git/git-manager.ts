@@ -68,8 +68,8 @@ export class GitManager {
           properties: {},
           additionalProperties: false
         },
-        execute: async () =>
-          this.git(workspacePath, ['status', '--short', '--branch'])
+        execute: async (_input, context) =>
+          this.git(workspacePath, ['status', '--short', '--branch'], context?.signal)
       },
       {
         name: 'git_diff',
@@ -87,12 +87,12 @@ export class GitManager {
           },
           additionalProperties: false
         },
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = inputObject(input)
           const args = ['diff', '--no-ext-diff']
           if (value.cached === true) args.push('--cached')
           if (str(value.path)) args.push('--', await resolveGitPath(str(value.path)))
-          return this.git(workspacePath, args)
+          return this.git(workspacePath, args, context?.signal)
         }
       },
       {
@@ -111,7 +111,7 @@ export class GitManager {
           },
           additionalProperties: false
         },
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = inputObject(input)
           const limit = Math.max(1, Math.min(50, Number(value.limit ?? 20)))
           const args = [
@@ -121,7 +121,7 @@ export class GitManager {
             '--pretty=format:%h %ad %an %s'
           ]
           if (str(value.path)) args.push('--', await resolveReadPath(str(value.path)))
-          return this.git(workspacePath, args)
+          return this.git(workspacePath, args, context?.signal)
         }
       },
       {
@@ -142,7 +142,7 @@ export class GitManager {
           required: ['path'],
           additionalProperties: false
         },
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = inputObject(input)
           const file = await resolveReadPath(str(value.path))
           const args = ['blame', '--date=short']
@@ -152,7 +152,7 @@ export class GitManager {
             args.push(`-L${start},${end}`)
           }
           args.push('--', file)
-          return this.git(workspacePath, args)
+          return this.git(workspacePath, args, context?.signal)
         }
       },
       {
@@ -188,7 +188,7 @@ export class GitManager {
           required: ['paths'],
           additionalProperties: false
         },
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = inputObject(input)
           if (!Array.isArray(value.paths) || value.paths.length === 0) {
             throw new Error('缺少要暂存的文件路径')
@@ -198,7 +198,7 @@ export class GitManager {
             if (typeof item !== 'string') throw new Error('路径必须是字符串')
             files.push(await resolveGitPath(item))
           }
-          return this.git(workspacePath, ['add', '--', ...files])
+          return this.git(workspacePath, ['add', '--', ...files], context?.signal)
         }
       },
       {
@@ -217,7 +217,7 @@ export class GitManager {
           required: ['paths'],
           additionalProperties: false
         },
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = inputObject(input)
           const files: string[] = []
           for (const item of Array.isArray(value.paths) ? value.paths : []) {
@@ -225,7 +225,11 @@ export class GitManager {
             files.push(await resolveGitPath(item))
           }
           if (files.length === 0) throw new Error('缺少文件路径')
-          return this.git(workspacePath, ['restore', '--staged', '--', ...files])
+          return this.git(
+            workspacePath,
+            ['restore', '--staged', '--', ...files],
+            context?.signal
+          )
         }
       },
       {
@@ -246,10 +250,10 @@ export class GitManager {
         },
         describeInput: (input) =>
           `Git 提交：${str(inputObject(input).message).slice(0, 200)}`,
-        execute: async (input) => {
+        execute: async (input, context) => {
           const message = str(inputObject(input).message).trim()
           if (!message) throw new Error('提交信息不能为空')
-          return this.git(workspacePath, ['commit', '-m', message])
+          return this.git(workspacePath, ['commit', '-m', message], context?.signal)
         }
       },
       {
@@ -265,8 +269,12 @@ export class GitManager {
           properties: {},
           additionalProperties: false
         },
-        execute: async () =>
-          this.git(workspacePath, ['worktree', 'list', '--porcelain'])
+        execute: async (_input, context) =>
+          this.git(
+            workspacePath,
+            ['worktree', 'list', '--porcelain'],
+            context?.signal
+          )
       },
       {
         name: 'git_worktree_create',
@@ -290,7 +298,7 @@ export class GitManager {
           const target = await resolveWritePath(str(value.path), context)
           const args = ['worktree', 'add', target]
           if (str(value.ref)) args.push(safeRef(str(value.ref)))
-          return this.git(workspacePath, args)
+          return this.git(workspacePath, args, context?.signal)
         }
       },
       {
@@ -309,17 +317,26 @@ export class GitManager {
         },
         execute: async (input, context) => {
           const target = await resolveWritePath(str(inputObject(input).path), context)
-          return this.git(workspacePath, ['worktree', 'remove', target])
+          return this.git(
+            workspacePath,
+            ['worktree', 'remove', target],
+            context?.signal
+          )
         }
       }
     ]
   }
 
-  private async git(cwd: string, args: string[]): Promise<string> {
+  private async git(
+    cwd: string,
+    args: string[],
+    signal?: AbortSignal
+  ): Promise<string> {
     const result = await runProcess('git', args, {
       cwd,
       timeoutMs: 60_000,
-      maxOutputChars: 50 * 1024
+      maxOutputChars: 50 * 1024,
+      signal
     })
     if (result.code !== 0) {
       throw new Error(

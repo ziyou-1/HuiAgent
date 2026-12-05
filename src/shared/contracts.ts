@@ -14,6 +14,189 @@ export type ToolSource =
   | 'terminal'
   | 'git'
   | 'video'
+  | 'trendlume'
+
+export const CUT_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4'] as const
+export type CutRatio = (typeof CUT_RATIOS)[number]
+
+export const CUT_VARIANTS = ['horizontal', 'vertical', 'square'] as const
+export type CutVariant = (typeof CUT_VARIANTS)[number]
+
+export type CutSubtitleLanguage = 'source' | 'target' | 'bilingual'
+export type CutDubbingLanguage = 'source' | 'target'
+export type CutSubtitlePosition = 'top' | 'bottom'
+
+/**
+ * CutAgent 在 HuiAgent 中可选择的常用成片配置。
+ * 这些字段会作为 cut_plan_production / cut_plan_rework 的默认 outputProfile，
+ * 模型在单次工具调用里显式填写的字段优先。
+ */
+export interface CutOutputProfileSettings {
+  ratio: CutRatio
+  variants: CutVariant[]
+  subtitles: boolean
+  subtitleLanguage: CutSubtitleLanguage
+  subtitlePosition: CutSubtitlePosition
+  subtitleFontScale: number
+  subtitleOutline: number
+  subtitlePrimaryColor: string
+  subtitleOutlineColor: string
+  /** 关键词高亮颜色；只在 subtitleHighlightKeywords 非空时生效 */
+  subtitleHighlightColor: string
+  /** 需要以高亮颜色强调的字幕关键词；空数组表示不高亮 */
+  subtitleHighlightKeywords: string[]
+  generateVoice: boolean
+  dubbingLanguage: CutDubbingLanguage
+  targetLanguage: string
+  voice: string
+  voiceSpeed: number
+  videoSpeed: number
+}
+
+export function createDefaultCutOutputProfile(): CutOutputProfileSettings {
+  return {
+    ratio: '16:9',
+    variants: [],
+    subtitles: true,
+    subtitleLanguage: 'source',
+    subtitlePosition: 'bottom',
+    subtitleFontScale: 1,
+    subtitleOutline: 2,
+    subtitlePrimaryColor: '#FFFFFF',
+    subtitleOutlineColor: '#101010',
+    subtitleHighlightColor: '#FFD84D',
+    subtitleHighlightKeywords: [],
+    generateVoice: true,
+    dubbingLanguage: 'source',
+    targetLanguage: 'en',
+    voice: 'default',
+    voiceSpeed: 1,
+    videoSpeed: 1
+  }
+}
+
+function recordOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function booleanSetting(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback
+}
+
+function numberSetting(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(max, Math.max(min, value))
+    : fallback
+}
+
+function colorSetting(value: unknown, fallback: string): string {
+  return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
+    ? value.toUpperCase()
+    : fallback
+}
+
+function keywordSettings(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return [
+    ...new Set(
+      value
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim().slice(0, 40))
+        .filter(Boolean)
+    )
+  ].slice(0, 20)
+}
+
+export function normalizeCutOutputProfile(
+  value: unknown
+): CutOutputProfileSettings {
+  const defaults = createDefaultCutOutputProfile()
+  const raw = recordOf(value)
+  const ratio = CUT_RATIOS.includes(raw.ratio as CutRatio)
+    ? (raw.ratio as CutRatio)
+    : defaults.ratio
+  const duplicateVariant =
+    ratio === '16:9' ? 'horizontal' : ratio === '9:16' ? 'vertical' : ratio === '1:1' ? 'square' : null
+  const requestedVariants = Array.isArray(raw.variants) ? raw.variants : []
+  const variants = requestedVariants.length
+    ? CUT_VARIANTS.filter(
+        (variant) =>
+          requestedVariants.includes(variant) && variant !== duplicateVariant
+      )
+    : []
+  return {
+    ratio,
+    variants,
+    subtitles: booleanSetting(raw.subtitles, defaults.subtitles),
+    subtitleLanguage:
+      raw.subtitleLanguage === 'source' ||
+      raw.subtitleLanguage === 'target' ||
+      raw.subtitleLanguage === 'bilingual'
+        ? raw.subtitleLanguage
+        : defaults.subtitleLanguage,
+    subtitlePosition:
+      raw.subtitlePosition === 'top' || raw.subtitlePosition === 'bottom'
+        ? raw.subtitlePosition
+        : defaults.subtitlePosition,
+    subtitleFontScale: numberSetting(
+      raw.subtitleFontScale,
+      defaults.subtitleFontScale,
+      0.6,
+      1.8
+    ),
+    subtitleOutline: numberSetting(
+      raw.subtitleOutline,
+      defaults.subtitleOutline,
+      0,
+      8
+    ),
+    subtitlePrimaryColor: colorSetting(
+      raw.subtitlePrimaryColor,
+      defaults.subtitlePrimaryColor
+    ),
+    subtitleOutlineColor: colorSetting(
+      raw.subtitleOutlineColor,
+      defaults.subtitleOutlineColor
+    ),
+    subtitleHighlightColor: colorSetting(
+      raw.subtitleHighlightColor,
+      defaults.subtitleHighlightColor
+    ),
+    subtitleHighlightKeywords: keywordSettings(raw.subtitleHighlightKeywords),
+    generateVoice: booleanSetting(raw.generateVoice, defaults.generateVoice),
+    dubbingLanguage:
+      raw.dubbingLanguage === 'source' || raw.dubbingLanguage === 'target'
+        ? raw.dubbingLanguage
+        : defaults.dubbingLanguage,
+    targetLanguage:
+      typeof raw.targetLanguage === 'string' && raw.targetLanguage.trim()
+        ? raw.targetLanguage.trim().slice(0, 32)
+        : defaults.targetLanguage,
+    voice:
+      typeof raw.voice === 'string' && raw.voice.trim()
+        ? raw.voice.trim().slice(0, 200)
+        : defaults.voice,
+    voiceSpeed: numberSetting(
+      raw.voiceSpeed,
+      defaults.voiceSpeed,
+      0.5,
+      2
+    ),
+    videoSpeed: numberSetting(
+      raw.videoSpeed,
+      defaults.videoSpeed,
+      0.5,
+      2
+    )
+  }
+}
 
 export type ToolStatus =
   | 'pending'
@@ -36,6 +219,18 @@ export interface ToolAttachment {
   height: number
 }
 
+export interface UserQuestionOption {
+  label: string
+  description?: string
+}
+
+export interface UserQuestion {
+  question: string
+  header?: string
+  options?: UserQuestionOption[]
+  allowOther?: boolean
+}
+
 export interface ToolPart {
   type: 'tool'
   toolCallId: string
@@ -49,6 +244,7 @@ export interface ToolPart {
   approvalScope?: 'task'
   approvalRisk?: RiskClass
   awaitingApproval?: boolean
+  awaitingQuestion?: UserQuestion
   delegation?: DelegationRef
   videoJob?: VideoJobView
   status: ToolStatus
@@ -57,7 +253,7 @@ export interface ToolPart {
   attachments?: ToolAttachment[]
 }
 
-export type AttachmentKind = 'text' | 'image' | 'document'
+export type AttachmentKind = 'text' | 'image' | 'document' | 'video'
 
 export interface FileAttachment {
   id: string
@@ -72,6 +268,12 @@ export interface FileAttachment {
 }
 
 export interface ClipboardImageInput {
+  name?: string
+  mimeType: string
+  bytes: Uint8Array
+}
+
+export interface ClipboardFileInput {
   name?: string
   mimeType: string
   bytes: Uint8Array
@@ -114,6 +316,8 @@ export interface Session {
   summaryCursor: number
   model: string | null
   workspacePath: string | null
+  videoProfile: CutOutputProfileSettings | null
+  trendlumeProfile: TrendlumeGenerationProfile | null
   permissionMode: PermissionMode
   goal: string | null
   planMode: boolean
@@ -128,6 +332,9 @@ export interface Session {
   runStep: number
   runStartedAt: string | null
   runFinishedAt: string | null
+  pinnedAt: string | null
+  unread: boolean
+  archivedAt: string | null
   createdAt: string
   updatedAt: string
 }
@@ -150,6 +357,7 @@ export interface AgentProfile {
   providerId: string
   model: string
   workspacePath: string | null
+  videoProfile: CutOutputProfileSettings | null
   allowedTools: string[]
   enabled: boolean
   createdAt: string
@@ -164,8 +372,22 @@ export interface AgentProfileDraft {
   providerId: string
   model: string
   workspacePath?: string | null
+  videoProfile?: CutOutputProfileSettings | null
   allowedTools: string[]
   enabled: boolean
+}
+
+export interface CutVoice {
+  id: string
+  name: string
+  language: string
+  gender: string
+}
+
+export interface CutSpeechCatalog {
+  mode: string
+  label: string
+  voices: CutVoice[]
 }
 
 export type VideoServicePhase =
@@ -194,6 +416,201 @@ export interface VideoServiceStatus {
   activeJobs: number
   lastError: string | null
   logPath: string
+}
+
+export interface TrendlumeSettings {
+  baseUrl: string
+  uiUrl: string
+  projectRoot: string
+  outputWorkspace: string
+  requestTimeoutMs: number
+}
+
+export interface TrendlumeStatus {
+  ready: boolean
+  baseUrl: string
+  app: string | null
+  version: string | null
+  message: string
+}
+
+export const TRENDLUME_ASPECT_RATIOS = ['9:16', '16:9', '1:1'] as const
+export type TrendlumeAspectRatio = (typeof TRENDLUME_ASPECT_RATIOS)[number]
+
+export const TRENDLUME_CONTENT_MODES = [
+  'generated_image',
+  'generated_video',
+  'online_asset'
+] as const
+export type TrendlumeContentMode =
+  (typeof TRENDLUME_CONTENT_MODES)[number]
+
+export const TRENDLUME_STYLE_PRESETS = [
+  {
+    value: 'stick_figure',
+    label: '简约火柴人',
+    description: '黑白线条与纯白留白，适合概念拆解和流程说明'
+  },
+  {
+    value: 'minimalist_line_art',
+    label: '简笔画插画',
+    description: '流畅手绘轮廓与少量色彩，适合知识卡点和日常解释'
+  },
+  {
+    value: 'chinese_ink',
+    label: '中国水墨国潮',
+    description: '水墨笔触与东方留白，适合历史文化和情绪叙事'
+  },
+  {
+    value: 'cinematic_real',
+    label: '电影写实摄影',
+    description: '真实材质、浅景深与戏剧光影，适合人物、产品和纪实画面'
+  },
+  {
+    value: 'animation',
+    label: '现代动画',
+    description: '现代2D动画电影质感、赛璐璐厚涂、色彩鲜明；明确排除火柴人和简笔画'
+  },
+  {
+    value: 'custom',
+    label: '自定义风格',
+    description: '手动指定风格、光线、材质和构图'
+  }
+] as const
+export type TrendlumeStylePreset =
+  | (typeof TRENDLUME_STYLE_PRESETS)[number]['value']
+  | ''
+
+export interface TrendlumeGenerationProfile {
+  aspectRatio: TrendlumeAspectRatio
+  contentMode: TrendlumeContentMode
+  stylePreset: TrendlumeStylePreset
+  promptPrefix: string
+  llmProviderId: string
+  searchProviderId: string
+  ttsProviderId: string
+  imageProviderId: string
+  videoProviderId: string
+  materialProviderId: string
+  voiceId: string
+  speed: number
+  imageWorkflowId: string
+  videoWorkflowId: string
+  subtitleHighlightColor: string
+  subtitleHighlightKeywords: string[]
+}
+
+export function createDefaultTrendlumeGenerationProfile(): TrendlumeGenerationProfile {
+  return {
+    aspectRatio: '9:16',
+    contentMode: 'generated_image',
+    stylePreset: '',
+    promptPrefix: '',
+    llmProviderId: '',
+    searchProviderId: '',
+    ttsProviderId: '',
+    imageProviderId: '',
+    videoProviderId: '',
+    materialProviderId: '',
+    voiceId: '',
+    speed: 1,
+    imageWorkflowId: '',
+    videoWorkflowId: '',
+    subtitleHighlightColor: '#FFD84D',
+    subtitleHighlightKeywords: []
+  }
+}
+
+function cleanSettingId(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+export function normalizeTrendlumeGenerationProfile(
+  value: unknown
+): TrendlumeGenerationProfile {
+  const defaults = createDefaultTrendlumeGenerationProfile()
+  const raw = recordOf(value)
+  const stylePreset = cleanSettingId(raw.stylePreset)
+  return {
+    aspectRatio: TRENDLUME_ASPECT_RATIOS.includes(
+      raw.aspectRatio as TrendlumeAspectRatio
+    )
+      ? (raw.aspectRatio as TrendlumeAspectRatio)
+      : defaults.aspectRatio,
+    contentMode: TRENDLUME_CONTENT_MODES.includes(
+      raw.contentMode as TrendlumeContentMode
+    )
+      ? (raw.contentMode as TrendlumeContentMode)
+      : defaults.contentMode,
+    stylePreset: TRENDLUME_STYLE_PRESETS.some(
+      (preset) => preset.value === stylePreset
+    )
+      ? (stylePreset as TrendlumeStylePreset)
+      : defaults.stylePreset,
+    promptPrefix: cleanSettingId(raw.promptPrefix).slice(0, 500),
+    llmProviderId: cleanSettingId(raw.llmProviderId),
+    searchProviderId: cleanSettingId(raw.searchProviderId),
+    ttsProviderId: cleanSettingId(raw.ttsProviderId),
+    imageProviderId: cleanSettingId(raw.imageProviderId),
+    videoProviderId: cleanSettingId(raw.videoProviderId),
+    materialProviderId: cleanSettingId(raw.materialProviderId),
+    voiceId: cleanSettingId(raw.voiceId),
+    speed: numberSetting(raw.speed, defaults.speed, 0.5, 2),
+    imageWorkflowId: cleanSettingId(raw.imageWorkflowId),
+    videoWorkflowId: cleanSettingId(raw.videoWorkflowId),
+    subtitleHighlightColor: colorSetting(
+      raw.subtitleHighlightColor,
+      defaults.subtitleHighlightColor
+    ),
+    subtitleHighlightKeywords: keywordSettings(raw.subtitleHighlightKeywords)
+  }
+}
+
+export interface TrendlumeProviderOption {
+  id: string
+  providerType: string
+  providerName: string
+  displayName: string
+  enabled: boolean
+  isDefault: boolean
+  defaultVoice: string | null
+  defaultWorkflow: string | null
+}
+
+export interface TrendlumeWorkflowOption {
+  id: string
+  name: string
+  type: string
+}
+
+export interface TrendlumeVoiceOption {
+  id: string
+  name: string
+  gender: string
+  language: string
+  locale: string
+}
+
+export interface TrendlumeGenerationCatalog {
+  providers: TrendlumeProviderOption[]
+  workflows: TrendlumeWorkflowOption[]
+  defaults: TrendlumeGenerationProfile
+  warnings: string[]
+}
+
+export interface TrendlumeSessionTask {
+  id: string
+  sessionId: string
+  projectId: string
+  taskId: string
+  title: string
+  mode: string
+  editorialStatus: string
+  productionStatus: string
+  latestJobStatus: string | null
+  latestJobProgress: number | null
+  updatedAt: string
+  url: string
 }
 
 export interface VideoArtifactView {
@@ -833,6 +1250,12 @@ export interface ApprovalInput {
   decision: ApprovalDecision
 }
 
+export interface UserQuestionAnswerInput {
+  runId: string
+  toolCallId: string
+  answer: string
+}
+
 export type ApprovalDecision = 'allow' | 'allow-task' | 'deny'
 
 interface ChatEventScope {
@@ -921,7 +1344,19 @@ export interface HuiApi {
       workspacePath?: string | null
     ): Promise<Session>
     rename(id: string, title: string): Promise<Session>
+    setPinned(id: string, pinned: boolean): Promise<Session>
+    setUnread(id: string, unread: boolean): Promise<Session>
+    setArchived(id: string, archived: boolean): Promise<Session>
+    branch(id: string, throughMessageId?: string | null): Promise<Session>
     setModel(id: string, model: string): Promise<Session>
+    setVideoProfile(
+      id: string,
+      videoProfile: CutOutputProfileSettings
+    ): Promise<Session>
+    setTrendlumeProfile(
+      id: string,
+      profile: TrendlumeGenerationProfile
+    ): Promise<Session>
     setPermissionMode(id: string, mode: PermissionMode): Promise<Session>
     setGoal(id: string, goal: string | null): Promise<Session>
     setPlanMode(id: string, enabled: boolean): Promise<Session>
@@ -937,9 +1372,14 @@ export interface HuiApi {
   }
   files: {
     pick(sessionId: string | null): Promise<FileAttachment[]>
+    ingestPaths(paths: string[]): Promise<FileAttachment[]>
     ingestClipboardImage(
       input: ClipboardImageInput
     ): Promise<FileAttachment>
+    ingestClipboardFile(
+      input: ClipboardFileInput
+    ): Promise<FileAttachment>
+    pathForFile(file: File): string
     imagePreview(
       attachment: FileAttachment,
       maxDimension?: number
@@ -961,6 +1401,7 @@ export interface HuiApi {
   video: {
     getSettings(): Promise<VideoServiceSettings>
     saveSettings(settings: VideoServiceSettings): Promise<VideoServiceSettings>
+    voices(): Promise<CutSpeechCatalog>
     status(): Promise<VideoServiceStatus>
     test(): Promise<{ ok: boolean; message: string }>
     start(): Promise<VideoServiceStatus>
@@ -970,6 +1411,15 @@ export interface HuiApi {
     onStatus(listener: (status: VideoServiceStatus) => void): () => void
     onOpenSession(listener: (sessionId: string) => void): () => void
   }
+  trendlume: {
+    getSettings(): Promise<TrendlumeSettings>
+    saveSettings(settings: TrendlumeSettings): Promise<TrendlumeSettings>
+    test(): Promise<TrendlumeStatus>
+    openOutput(): Promise<void>
+    listSessionTasks(sessionId: string): Promise<TrendlumeSessionTask[]>
+    getGenerationCatalog(): Promise<TrendlumeGenerationCatalog>
+    listVoices(providerId?: string): Promise<TrendlumeVoiceOption[]>
+  }
   chat: {
     send(input: ChatSendInput): Promise<ChatSendResult>
     runTool(input: ChatDirectToolInput): Promise<ChatSendResult>
@@ -977,6 +1427,7 @@ export interface HuiApi {
     tools(sessionId: string): Promise<AgentToolOption[]>
     stop(runId: string): Promise<void>
     approve(input: ApprovalInput): Promise<void>
+    answerQuestion(input: UserQuestionAnswerInput): Promise<void>
     revokeComputerGrant(runId: string): Promise<void>
     onEvent(listener: (event: ChatEvent) => void): () => void
   }
@@ -1040,9 +1491,13 @@ export interface HuiApi {
     setEnabled(id: string, enabled: boolean): Promise<LspServerInfo>
   }
   terminals: {
-    list(): Promise<TerminalSessionInfo[]>
-    output(id: string, cursor?: number): Promise<{ output: string; cursor: number }>
-    terminate(id: string): Promise<void>
+    list(sessionId?: string): Promise<TerminalSessionInfo[]>
+    output(
+      id: string,
+      cursor?: number,
+      sessionId?: string
+    ): Promise<{ output: string; cursor: number }>
+    terminate(id: string, sessionId?: string): Promise<void>
   }
   computer: {
     status(sessionId: string): Promise<ComputerStatus>
@@ -1064,7 +1519,6 @@ export interface HuiApi {
       sessionId: string,
       input?: ComputerObserveInput
     ): Promise<ComputerObservation>
-    act(sessionId: string, input: ComputerActInput): Promise<ComputerObservation>
     input(sessionId: string, action: ComputerAction): Promise<ComputerFrame | null>
     zoom(
       sessionId: string,

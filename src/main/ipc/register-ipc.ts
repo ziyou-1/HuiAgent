@@ -5,14 +5,16 @@ import type {
   AgentProfileDraft,
   AgentSettings,
   ApprovalInput,
+  AttachmentPart,
   ChatDirectToolInput,
   ChatEvent,
   ChatSendInput,
+  ClipboardFileInput,
   ClipboardImageInput,
-  ComputerActInput,
   ComputerAction,
   ComputerObserveInput,
   ComputerTarget,
+  CutOutputProfileSettings,
   FeedbackInput,
   FileAttachment,
   GitHubSkillInstallInput,
@@ -22,6 +24,10 @@ import type {
   PermissionMode,
   ProviderDraft,
   SearchSettingsDraft,
+  TrendlumeGenerationProfile,
+  TrendlumeSettings,
+  TrendlumeStatus,
+  UserQuestionAnswerInput,
   VideoServiceSettings,
   VideoServiceStatus
 } from '@shared/contracts'
@@ -45,6 +51,7 @@ import type { SkillManager } from '../skills/skill-manager'
 import type { TerminalManager } from '../terminal/terminal-manager'
 import type { WebService } from '../web/web-service'
 import type { VideoRuntime } from '../video/video-runtime'
+import type { TrendlumeRuntime } from '../trendlume/trendlume-runtime'
 
 export interface IpcServices {
   db: HuiDatabase
@@ -64,6 +71,7 @@ export interface IpcServices {
   feedback: FeedbackService
   computer: ComputerManager
   video: VideoRuntime
+  trendlume: TrendlumeRuntime
   getWindow: () => BrowserWindow | null
   getDataDir: () => string
   getAppRoot: () => string
@@ -98,11 +106,13 @@ export function registerIpc(services: IpcServices): void {
     agentProfiles,
     feedback,
     computer,
-    video
+    video,
+    trendlume
   } = services
 
   ipcMain.handle('app:bootstrap', () => {
     agentProfiles.ensureCutAgentForCatalog()
+    agentProfiles.ensureVideoCreatorAgentForCatalog()
     return {
       version: services.version,
       platform: process.platform,
@@ -187,25 +197,102 @@ export function registerIpc(services: IpcServices): void {
       agentProfileId?: string | null,
       workspacePath?: string | null
     ) => {
-      if (agentProfileId) {
-        const profile = agentProfiles.getEnabled(agentProfileId)
-        return db.createSession(undefined, profile.id, profile.workspacePath)
-      }
       const clean = workspacePath?.trim() || null
       if (clean) {
         const info = await stat(clean).catch(() => null)
         if (!info?.isDirectory()) throw new Error('会话文件夹不存在或不是目录')
       }
+      if (agentProfileId) {
+        const profile = agentProfiles.getEnabled(agentProfileId)
+        return db.createSession(undefined, profile.id, clean ?? profile.workspacePath)
+      }
       return db.createSession(undefined, null, clean)
     }
   )
   ipcMain.handle('session:rename', (_event, id: string, title: string) => db.renameSession(id, title))
+  ipcMain.handle(
+    'session:set-pinned',
+    (_event, id: string, pinned: boolean) => db.setSessionPinned(id, pinned)
+  )
+  ipcMain.handle(
+    'session:set-unread',
+    (_event, id: string, unread: boolean) => db.setSessionUnread(id, unread)
+  )
+  ipcMain.handle(
+    'session:set-archived',
+    (_event, id: string, archived: boolean) => {
+      if (archived && agent.isSessionActive(id)) {
+        throw new Error('当前会话正在运行，请先停止任务再归档')
+      }
+      return db.setSessionArchived(id, archived)
+    }
+  )
+  ipcMain.handle(
+    'session:branch',
+    async (_event, id: string, throughMessageId?: string | null) => {
+      if (agent.isSessionActive(id)) {
+        throw new Error('当前会话正在运行，请先停止任务再创建分支')
+      }
+      const branched = db.branchSession(id, throughMessageId ?? null)
+      try {
+        const messages = db.getMessages(branched.id)
+        const referenced = messages.flatMap((message) =>
+          message.parts
+            .filter((part): part is AttachmentPart => part.type === 'attachment')
+            .map((part) => part.attachment)
+        )
+        if (referenced.length > 0) {
+          const cloned = await attachments.cloneForSession(
+            id,
+            branched.id,
+            referenced
+          )
+          for (const message of messages) {
+            let changed = false
+            const parts = message.parts.map((part) => {
+              if (part.type !== 'attachment') return part
+              const attachment = cloned.get(part.attachment.storageKey)
+              if (!attachment) return part
+              changed = true
+              return { ...part, attachment }
+            })
+            if (changed) db.updateMessage({ ...message, parts })
+          }
+        }
+        return branched
+      } catch (error) {
+        db.deleteSession(branched.id)
+        await attachments
+          .removeSession(branched.id)
+          .catch(() => undefined)
+        throw error
+      }
+    }
+  )
   ipcMain.handle('session:set-model', (_event, id: string, model: string) => {
     if (agent.isSessionActive(id)) {
       throw new Error('当前会话正在运行，请先停止任务再修改模型')
     }
     return db.setSessionModel(id, model)
   })
+  ipcMain.handle(
+    'session:set-video-profile',
+    (_event, id: string, videoProfile: CutOutputProfileSettings) => {
+      if (agent.isSessionActive(id)) {
+        throw new Error('当前会话正在运行，请先停止任务再修改剪辑配置')
+      }
+      return db.setSessionVideoProfile(id, videoProfile)
+    }
+  )
+  ipcMain.handle(
+    'session:set-trendlume-profile',
+    (_event, id: string, profile: TrendlumeGenerationProfile) => {
+      if (agent.isSessionActive(id)) {
+        throw new Error('当前会话正在运行，请先停止任务再修改制作配置')
+      }
+      return db.setSessionTrendlumeProfile(id, profile)
+    }
+  )
   ipcMain.handle('session:set-goal', (_event, id: string, goal: string | null) => {
     if (agent.isSessionActive(id)) {
       throw new Error('当前会话正在运行，请先停止任务再修改目标')
@@ -232,8 +319,12 @@ export function registerIpc(services: IpcServices): void {
   )
   ipcMain.handle(
     'session:set-computer-target',
-    (_event, id: string, target: ComputerTarget, confirmation: string) =>
-      computer.setTarget(id, target, confirmation)
+    (_event, id: string, target: ComputerTarget, confirmation: string) => {
+      if (agent.isSessionActive(id)) {
+        throw new Error('当前会话正在运行，请先停止任务再切换电脑目标')
+      }
+      return computer.setTarget(id, target, confirmation)
+    }
   )
   ipcMain.handle('session:remove', async (_event, id: string) => {
     if (agent.isSessionActive(id)) {
@@ -273,6 +364,7 @@ export function registerIpc(services: IpcServices): void {
 
   ipcMain.handle('agent:list', () => {
     agentProfiles.ensureCutAgentForCatalog()
+    agentProfiles.ensureVideoCreatorAgentForCatalog()
     return agentProfiles.list()
   })
   ipcMain.handle('agent:save', (_event, draft: AgentProfileDraft) =>
@@ -298,6 +390,9 @@ export function registerIpc(services: IpcServices): void {
   )
   ipcMain.handle('chat:stop', (_event, runId: string) => agent.stop(runId))
   ipcMain.handle('chat:approve', (_event, input: ApprovalInput) => agent.approve(input))
+  ipcMain.handle('chat:answer-question', (_event, input: UserQuestionAnswerInput) =>
+    agent.answerQuestion(input)
+  )
   ipcMain.handle('chat:revoke-computer-grant', (_event, runId: string) =>
     agent.revokeComputerGrant(runId)
   )
@@ -329,10 +424,24 @@ export function registerIpc(services: IpcServices): void {
     if (result.canceled || result.filePaths.length === 0) return []
     return attachments.ingestPaths(result.filePaths)
   })
+  ipcMain.handle('files:ingest-paths', (_event, paths: unknown) => {
+    if (
+      !Array.isArray(paths) ||
+      paths.some((path) => typeof path !== 'string' || !path.trim())
+    ) {
+      throw new Error('附件路径无效')
+    }
+    return attachments.ingestPaths(paths)
+  })
   ipcMain.handle(
     'files:ingest-clipboard-image',
     (_event, input: ClipboardImageInput) =>
       attachments.ingestClipboardImage(input)
+  )
+  ipcMain.handle(
+    'files:ingest-clipboard-file',
+    (_event, input: ClipboardFileInput) =>
+      attachments.ingestClipboardFile(input)
   )
   ipcMain.handle(
     'files:image-preview',
@@ -473,13 +582,20 @@ export function registerIpc(services: IpcServices): void {
     lsp.setEnabled(id, enabled)
   )
 
-  ipcMain.handle('terminal:list', () => terminal.list())
+  ipcMain.handle('terminal:list', (_event, sessionId?: string) => {
+    return sessionId ? terminal.listForSession(sessionId) : terminal.list()
+  })
   ipcMain.handle(
     'terminal:output',
-    (_event, id: string, cursor?: number) => terminal.output(id, cursor ?? 0)
+    (_event, id: string, cursor?: number, sessionId?: string) => {
+      return terminal.output(id, cursor ?? 0, sessionId)
+    }
   )
-  ipcMain.handle('terminal:terminate', (_event, id: string) =>
-    terminal.terminate(id)
+  ipcMain.handle(
+    'terminal:terminate',
+    (_event, id: string, sessionId?: string) => {
+      return terminal.terminate(id, sessionId)
+    }
   )
 
   ipcMain.handle('computer:status', (_event, sessionId: string) =>
@@ -526,11 +642,6 @@ export function registerIpc(services: IpcServices): void {
     'computer:observe',
     (_event, sessionId: string, input?: ComputerObserveInput) =>
       computer.observe(sessionId, input)
-  )
-  ipcMain.handle(
-    'computer:act',
-    (_event, sessionId: string, input: ComputerActInput) =>
-      computer.act(sessionId, input)
   )
   ipcMain.handle(
     'computer:input',
@@ -585,6 +696,7 @@ export function registerIpc(services: IpcServices): void {
     'video:settings-save',
     (_event, settings: VideoServiceSettings) => video.manager.saveSettings(settings)
   )
+  ipcMain.handle('video:voices', () => video.client.listVoices())
   ipcMain.handle('video:status', () => video.manager.status())
   ipcMain.handle('video:test', () => video.manager.test())
   ipcMain.handle('video:start', () => video.manager.start())
@@ -608,6 +720,29 @@ export function registerIpc(services: IpcServices): void {
     const info = await stat(path).catch(() => null)
     if (!info?.isFile()) throw new Error('成片文件不存在')
     await shell.openPath(path)
+  })
+
+  ipcMain.handle('trendlume:settings-get', () => trendlume.getSettings())
+  ipcMain.handle(
+    'trendlume:settings-save',
+    (_event, settings: TrendlumeSettings) => trendlume.saveSettings(settings)
+  )
+  ipcMain.handle('trendlume:test', (): Promise<TrendlumeStatus> =>
+    trendlume.test()
+  )
+  ipcMain.handle('trendlume:session-tasks', (_event, sessionId: string) =>
+    trendlume.listSessionTasks(sessionId)
+  )
+  ipcMain.handle('trendlume:generation-catalog', () =>
+    trendlume.getGenerationCatalog()
+  )
+  ipcMain.handle('trendlume:list-voices', (_event, providerId?: string) =>
+    trendlume.listVoices(providerId)
+  )
+  ipcMain.handle('trendlume:open-output', async () => {
+    const output = trendlume.getSettings().outputWorkspace
+    await mkdir(output, { recursive: true })
+    await shell.openPath(output)
   })
 
   video.manager.subscribe((status: VideoServiceStatus) => {

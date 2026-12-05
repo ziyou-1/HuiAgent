@@ -268,6 +268,8 @@ export class CuaDriverClient {
   private readonly zIndexes = new Map<string, number | null>()
   private frameCache: ComputerFrame | null = null
   private frameCachedAt = 0
+  private frameWindows: ComputerWindow[] = []
+  private frameWindowsCheckedAt = 0
 
   constructor(
     private readonly tempDir: string,
@@ -314,12 +316,22 @@ export class CuaDriverClient {
     }
   }
 
-  async frame(): Promise<ComputerFrame | null> {
-    if (Date.now() - this.frameCachedAt < 200 && this.frameCache) {
-      return this.frameCache
-    }
+  async frame(
+    guard?: (windows: ComputerWindow[]) => void
+  ): Promise<ComputerFrame | null> {
     try {
+      if (Date.now() - this.frameCachedAt < 200 && this.frameCache) {
+        guard?.(this.frameWindows)
+        return this.frameCache
+      }
       await this.ensureAvailable()
+      let windows = this.frameWindows
+      if (Date.now() - this.frameWindowsCheckedAt >= 500) {
+        windows = await this.listWindows()
+        this.frameWindows = windows
+        this.frameWindowsCheckedAt = Date.now()
+      }
+      guard?.(windows)
       const result = await this.call(
         'get_desktop_state',
         { max_image_dimension: 1280, session: CUA_SESSION },
@@ -343,11 +355,24 @@ export class CuaDriverClient {
     }
   }
 
-  async observe(input: ComputerObserveInput = {}): Promise<ComputerObservation> {
+  async observe(
+    input: ComputerObserveInput = {},
+    options: {
+      guard?: (window: ComputerWindow | null, activeWindow: string) => void
+    } = {}
+  ): Promise<ComputerObservation> {
     await this.ensureAvailable()
     const windows = await this.listWindows()
     const capturedAt = new Date().toISOString()
     if (input.scope === 'screen') {
+      const activeWindow =
+        windows.find((window) => window.isForeground)?.title ??
+        windows[0]?.title ??
+        ''
+      if (windows.length === 0) options.guard?.(null, activeWindow)
+      for (const window of windows) {
+        options.guard?.(window, activeWindow)
+      }
       const captureDesktop = (): Promise<JsonRecord> =>
         this.call(
           'get_desktop_state',
@@ -424,6 +449,10 @@ export class CuaDriverClient {
     }
 
     const target = this.selectWindow(windows, input.windowId, input.windowTitle)
+    options.guard?.(
+      target,
+      windows.find((window) => window.isForeground)?.title ?? target.title
+    )
     const readWindow = (captureOnly: boolean): Promise<JsonRecord> =>
       this.call(
         'get_window_state',

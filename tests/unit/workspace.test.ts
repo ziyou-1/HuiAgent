@@ -1,4 +1,11 @@
-import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
+import {
+  mkdtemp,
+  mkdir,
+  realpath,
+  rm,
+  symlink,
+  writeFile
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -86,5 +93,39 @@ describe('resolveInsideWorkspace', () => {
     } finally {
       await rm(outside, { force: true })
     }
+  })
+
+  it('rejects a final symlink that resolves outside the workspace', async () => {
+    const root = await makeRoot()
+    const outside = await makeRoot()
+    const link = join(root, 'linked')
+    try {
+      await symlink(
+        outside,
+        link,
+        process.platform === 'win32' ? 'junction' : 'dir'
+      )
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'EPERM' || code === 'EACCES') return
+      throw error
+    }
+
+    await expect(
+      resolveToolPath(root, 'linked', {
+        fullAccess: false,
+        allowExternal: false,
+        forWrite: true
+      })
+    ).rejects.toThrow('超出当前工作区')
+
+    const approved = await resolveToolPath(root, 'linked', {
+      fullAccess: false,
+      allowExternal: true,
+      forWrite: true
+    })
+    expect(approved.external).toBe(true)
+    expect(approved.target).toBe(await realpath(outside))
+    expect(await isExternalToolPath(root, 'linked', true)).toBe(true)
   })
 })

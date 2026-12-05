@@ -6,6 +6,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+$script:frameCheckAt = [DateTime]::MinValue
+$script:frameCheckRecords = @()
+$script:frameCheckActive = ""
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient
@@ -446,6 +449,36 @@ function Get-WindowRecords {
   return @($records | Sort-Object -Property @{ Expression = { if ($_.Window.isForeground) { 0 } else { 1 } } }, @{ Expression = { $_.Window.bounds.width }; Descending = $true })
 }
 
+function Assert-AllowedWindowRecords {
+  param(
+    [object[]]$Records = @(),
+    [object]$Selected = $null,
+    [string]$ActiveWindow = "",
+    [string]$Scope = "window"
+  )
+  $pattern = '(?i)1password|bitwarden|keepass|lastpass|dashlane|password manager|\u51ED\u636E\u7BA1\u7406\u5668|\u94F6\u884C|\u7F51\u4E0A\u94F6\u884C|\bbank(?:ing)?\b|windows security|windows \u5B89\u5168\u4E2D\u5FC3|securityhealth|consent\.exe|lockapp\.exe|logonui\.exe|\u652F\u4ED8\u5B9D|alipay|paypal|\u5FAE\u4FE1\u652F\u4ED8|wechat pay'
+  $securityPattern = '(?i)consent\.exe|lockapp\.exe|logonui\.exe|UAC|\u5B89\u5168\u684C\u9762'
+  $candidates = if ($Scope -eq "screen") {
+    @($Records | ForEach-Object { $_.Window })
+  } elseif ($null -ne $Selected) {
+    @($Selected.Window)
+  } else {
+    @()
+  }
+  foreach ($window in $candidates) {
+    if ($null -eq $window) { continue }
+    $identity = "$($window.title) $($window.processName) $($window.className) $ActiveWindow"
+    if ($identity -notmatch $pattern) { continue }
+    if ($identity -match $securityPattern) {
+      throw "Stopped: the current window is the Windows secure desktop, UAC, or lock screen."
+    }
+    throw "Blocked: password manager, banking, payment, and Windows Security windows are off-limits."
+  }
+  if ($candidates.Count -eq 0 -and $ActiveWindow -match $pattern) {
+    throw "Blocked: the foreground window belongs to a sensitive application."
+  }
+}
+
 function Find-WindowRecord(
   [string]$Title = "",
   [string]$WindowId = "",
@@ -519,6 +552,7 @@ function Get-Observation {
       )
     }
   }
+  Assert-AllowedWindowRecords -Records $records -Selected $selected -ActiveWindow $activeWindow -Scope $Scope
 
   $captureBounds = [System.Drawing.Rectangle]::Intersect(
     $bounds,
@@ -533,6 +567,7 @@ function Get-Observation {
   $elements = New-Object System.Collections.ArrayList
   $elementsById = @{}
   $candidates = New-Object System.Collections.ArrayList
+  $elementsTruncated = $false
 
   if ($IncludeElements) {
     $root = if ($Scope -eq "screen") {
@@ -540,17 +575,33 @@ function Get-Observation {
     } else {
       $selected.Element
     }
-    $condition = New-Object System.Windows.Automation.PropertyCondition(
-      [System.Windows.Automation.AutomationElement]::IsControlElementProperty,
-      $true
-    )
-    $found = $root.FindAll(
-      [System.Windows.Automation.TreeScope]::Descendants,
-      $condition
-    )
-    for ($index = 0; $index -lt $found.Count; $index++) {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $stack = New-Object System.Collections.Stack
+    $visited = 0
+    $scanLimit = 12000
+    $scanTimeoutMs = 4000
+    $scanTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    $child = $walker.GetFirstChild($root)
+    while ($null -ne $child) {
+      $stack.Push($child)
+      $child = $walker.GetNextSibling($child)
+    }
+    while ($stack.Count -gt 0) {
+      if ($visited -ge $scanLimit -or $scanTimer.ElapsedMilliseconds -ge $scanTimeoutMs) {
+        $elementsTruncated = $true
+        break
+      }
+      $element = $stack.Pop()
+      $visited += 1
       try {
-        $element = $found.Item($index)
+        $child = $walker.GetFirstChild($element)
+        while ($null -ne $child) {
+          $stack.Push($child)
+          $child = $walker.GetNextSibling($child)
+        }
+      } catch {
+      }
+      try {
         $rectangle = $element.Current.BoundingRectangle
         if ($rectangle.Width -le 0 -or $rectangle.Height -le 0 -or $rectangle.IsEmpty) { continue }
         if ($rectangle.Right -lt $captureBounds.Left -or $rectangle.Bottom -lt $captureBounds.Top -or
@@ -659,7 +710,7 @@ function Get-Observation {
     window = if ($selected) { $selected.Window } else { $null }
     windows = @($records | ForEach-Object { $_.Window })
     elementCount = $candidates.Count
-    elementsTruncated = $candidates.Count -gt $elements.Count
+    elementsTruncated = $elementsTruncated -or $candidates.Count -gt $elements.Count
     elements = @($elements)
     data = $screenshot
     mimeType = "image/jpeg"
@@ -670,6 +721,18 @@ function Get-Observation {
 }
 
 function New-Frame {
+  $now = [DateTime]::UtcNow
+  if (
+    $script:frameCheckAt -eq [DateTime]::MinValue -or
+    ($now - $script:frameCheckAt).TotalMilliseconds -ge 500
+  ) {
+    $script:frameCheckRecords = @(Get-WindowRecords)
+    $script:frameCheckActive = [HuiAgent.Native]::ForegroundTitle()
+    Assert-AllowedWindowRecords -Records $script:frameCheckRecords -ActiveWindow $script:frameCheckActive -Scope "screen"
+    $script:frameCheckAt = $now
+  }
+  $records = $script:frameCheckRecords
+  $activeWindow = $script:frameCheckActive
   $bounds = [HuiAgent.Native]::VirtualScreen()
   [int]$width = 0
   [int]$height = 0
@@ -687,6 +750,8 @@ function New-Frame {
     width = $width
     height = $height
     capturedAt = (Get-Date).ToUniversalTime().ToString("o")
+    activeWindow = $activeWindow
+    windows = @($records | ForEach-Object { $_.Window })
   }
 }
 

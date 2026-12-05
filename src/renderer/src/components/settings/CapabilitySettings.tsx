@@ -67,10 +67,10 @@ const groups: Array<{ title: string; items: CapabilityItem[] }> = [
       {
         id: 'write',
         title: '写 / 改文件',
-        summary: '整文件写入，父目录自动创建',
+        summary: '整文件写入与精确多文件补丁',
         detail:
-          '内置 write_file；精确替换、多文件补丁和批量编辑可通过技能脚本、插件或 MCP 提供。',
-        state: 'partial',
+          '内置 write_file 和 apply_patch；补丁上下文必须精确匹配，适合修改现有代码而不整文件覆盖。',
+        state: 'builtin',
         target: 'workspace'
       },
       {
@@ -119,14 +119,14 @@ const groups: Array<{ title: string; items: CapabilityItem[] }> = [
         title: '浏览器',
         summary: 'Playwright 隔离 Edge',
         detail:
-          '内置导航、快照、点击/填写、截图、标签页、控制台和网络记录；每个工作区使用独立持久配置。',
+          '内置导航、快照、点击/填写、截图、标签页、控制台和网络记录；每个 Agent 会话使用独立持久配置。',
         state: 'builtin',
         target: 'capabilities'
       },
       {
         id: 'orchestration',
         title: '代码编排',
-        summary: '原生 Agent Loop 与并行工具调用',
+        summary: '原生 Agent Loop 与批量工具调用',
         detail:
           'HuiAgent 自行控制推理、工具调用、审批和结果回传；当前没有 TypeScript run_code 沙箱。',
         state: 'builtin'
@@ -143,11 +143,11 @@ const groups: Array<{ title: string; items: CapabilityItem[] }> = [
       {
         id: 'plan',
         title: '计划 / 待办',
-        summary: '系统提示、步数上限和审批流程',
+        summary: '只读计划模式与结构化待办',
         detail:
-          '当前没有独立的 todo_write / 计划审批工具；复杂任务如需清单管理可由技能脚本补充。',
-        state: 'partial',
-        target: 'skills'
+          '内置 todo_write 维护多步骤任务状态；计划模式会阻止写入、执行和联网副作用工具。',
+        state: 'builtin',
+        target: 'capabilities'
       },
       {
         id: 'long-task',
@@ -161,10 +161,10 @@ const groups: Array<{ title: string; items: CapabilityItem[] }> = [
       {
         id: 'interaction',
         title: '用户交互',
-        summary: '工具审批与运行中停止',
+        summary: '结构化提问、工具审批与运行中停止',
         detail:
-          '支持允许、拒绝、按任务放行和紧急停止；当前没有独立的 ask_user_question 结构化提问工具。',
-        state: 'partial'
+          '内置 ask_user_question，可暂停任务等待选项或自由回答；同时支持允许、拒绝、按任务放行和紧急停止。',
+        state: 'builtin'
       }
     ]
   },

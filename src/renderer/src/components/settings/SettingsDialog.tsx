@@ -1,4 +1,5 @@
 import {
+  Archive,
   Brain,
   BookOpen,
   Film,
@@ -16,10 +17,12 @@ import type {
   AgentProfile,
   AgentSettings,
   BootstrapData,
-  ProviderProfile
+  ProviderProfile,
+  Session
 } from '@shared/contracts'
 import { AboutSettings } from './AboutSettings'
 import { AgentSettings as AgentBehaviorSettings } from './AgentSettings'
+import { ArchiveSettings } from './ArchiveSettings'
 import { CapabilitySettings } from './CapabilitySettings'
 import { McpSettings } from './McpSettings'
 import { MemorySettings } from './MemorySettings'
@@ -33,6 +36,7 @@ export type SettingsTab =
   | 'capabilities'
   | 'providers'
   | 'workspace'
+  | 'archive'
   | 'memory'
   | 'mcp'
   | 'plugins'
@@ -49,6 +53,7 @@ const tabs: Array<{
   { id: 'capabilities', label: '能力', icon: Layers3 },
   { id: 'providers', label: '模型', icon: Sparkles },
   { id: 'workspace', label: '工作区', icon: FolderOpen },
+  { id: 'archive', label: '归档', icon: Archive },
   { id: 'agent', label: '智能体', icon: SlidersHorizontal },
   { id: 'video', label: '视频', icon: Film },
   { id: 'memory', label: '记忆', icon: Brain },
@@ -65,10 +70,13 @@ export function SettingsDialog({
   providers,
   agentProfiles,
   settings,
+  sessions,
   onClose,
   onProvidersChanged,
   onAgentsChanged,
-  onSettingsChanged
+  onSettingsChanged,
+  onRestoreSession,
+  onDeleteSession
 }: {
   open: boolean
   initialTab: SettingsTab
@@ -76,10 +84,13 @@ export function SettingsDialog({
   providers: ProviderProfile[]
   agentProfiles: AgentProfile[]
   settings: AgentSettings
+  sessions: Session[]
   onClose: () => void
   onProvidersChanged: () => Promise<void>
   onAgentsChanged: () => Promise<void>
   onSettingsChanged: (settings: AgentSettings) => void
+  onRestoreSession: (id: string) => void
+  onDeleteSession: (id: string) => void
 }): React.JSX.Element | null {
   const [tab, setTab] = useState<SettingsTab>(initialTab)
 
@@ -145,6 +156,14 @@ export function SettingsDialog({
             )}
             {tab === 'workspace' && (
               <WorkspaceSettings settings={settings} onSettings={onSettingsChanged} />
+            )}
+            {tab === 'archive' && (
+              <ArchiveSettings
+                sessions={sessions}
+                agentProfiles={agentProfiles}
+                onRestore={onRestoreSession}
+                onDelete={onDeleteSession}
+              />
             )}
             {tab === 'agent' && (
               <AgentBehaviorSettings

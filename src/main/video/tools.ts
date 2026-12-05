@@ -1,24 +1,44 @@
-import { realpath, stat } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import { mkdir } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import type {
+  CutOutputProfileSettings,
   VideoArtifactView,
   VideoJobStatus,
   VideoJobView
 } from '@shared/contracts'
+import { normalizeCutOutputProfile } from '@shared/contracts'
+import type { AttachmentService } from '../attachments/attachment-service'
 import type { HuiDatabase } from '../db/database'
 import type { ToolExecutionResult, ToolSpec } from '../tools/types'
 import type { CutClient } from './cut-client'
-import type { CutJob } from './cut-types'
+import type { CutJob, CutPlan } from './cut-types'
 import type { VideoServiceManager } from './video-service-manager'
 
 export interface VideoToolContext {
   db: HuiDatabase
+  attachments: AttachmentService
   manager: VideoServiceManager
   client: CutClient
   workspacePath: string | null
   sessionId: string
   previewDir: string
+  outputProfileDefaults?: CutOutputProfileSettings | null
+}
+
+function ancestorSessionIds(db: HuiDatabase, sessionId: string): string[] {
+  const result: string[] = []
+  const seen = new Set<string>()
+  let current = db.getSession(sessionId)
+  while (current && !seen.has(current.id) && result.length < 8) {
+    seen.add(current.id)
+    result.push(current.id)
+    current = current.parentSessionId
+      ? db.getSession(current.parentSessionId)
+      : null
+  }
+  return result
 }
 
 function inputRecord(input: unknown): Record<string, unknown> {
@@ -55,6 +75,16 @@ function recordValue(
   if (value === undefined || value === null) return undefined
   if (typeof value !== 'object' || Array.isArray(value)) throw new Error(`${key} 必须是对象`)
   return value as Record<string, unknown>
+}
+
+function mergedOutputProfile(
+  input: Record<string, unknown>,
+  defaults?: CutOutputProfileSettings | null
+): Record<string, unknown> {
+  const explicit = recordValue(input, 'outputProfile') ?? {}
+  return defaults
+    ? { ...normalizeCutOutputProfile(defaults), ...explicit }
+    : explicit
 }
 
 async function safeWorkspacePath(root: string, requested: string): Promise<string> {
@@ -156,21 +186,423 @@ function toVideoJobView(record: {
 
 function planSummary(plan: {
   id: string
-  estimate: { total: number; confidence: string }
-  requiresConfirmation: boolean
+  estimate: { total: number }
   preview: { durationMs: number } | null
 }): string {
-  const cost =
-    plan.estimate.confidence === 'known-free' && plan.estimate.total === 0
-      ? '确认零成本'
-      : `预计 ¥${plan.estimate.total}`
-  return `已生成计划 ${plan.id}：${cost}${
-    plan.requiresConfirmation ? '，执行前需要你的确认' : '，可自动执行'
-  }${plan.preview ? `；预览 ${Math.round(plan.preview.durationMs / 1000)} 秒` : ''}`
+  const cost = `费用 ¥${plan.estimate.total}（仅供参考，不拦截执行）`
+  return `已生成计划 ${plan.id}：${cost}，可自动执行${
+    plan.preview ? `；预览 ${Math.round(plan.preview.durationMs / 1000)} 秒` : ''
+  }`
+}
+
+interface VisualUse {
+  scene: number
+  visual: string
+  startMs: number
+  endMs: number | null
+}
+
+function numericValue(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function collectVisualUses(scenes: unknown[]): VisualUse[] {
+  const uses: VisualUse[] = []
+  scenes.forEach((scene, index) => {
+    if (!scene || typeof scene !== 'object' || Array.isArray(scene)) return
+    const record = scene as Record<string, unknown>
+    const sceneNo = numericValue(record.no)
+    const number =
+      sceneNo !== null && Number.isInteger(sceneNo) && sceneNo > 0
+        ? sceneNo
+        : index + 1
+    const sceneDuration = numericValue(record.durationMs)
+    const push = (
+      visual: unknown,
+      startMs: number | null,
+      durationMs: number | null
+    ): void => {
+      if (typeof visual !== 'string' || !visual.trim()) return
+      const start = Math.max(0, startMs ?? 0)
+      const duration =
+        durationMs !== null && durationMs > 0 ? durationMs : sceneDuration
+      uses.push({
+        scene: number,
+        visual: visual.trim(),
+        startMs: start,
+        endMs: duration !== null && duration > 0 ? start + duration : null
+      })
+    }
+    push(record.visual, 0, sceneDuration)
+    if (Array.isArray(record.visuals)) {
+      for (const item of record.visuals) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+        const visual = item as Record<string, unknown>
+        push(
+          visual.visual,
+          numericValue(visual.startMs),
+          numericValue(visual.durationMs)
+        )
+      }
+    }
+  })
+  return uses
+}
+
+function duplicateVisualWarnings(scenes: unknown[]): string[] {
+  const groups = new Map<string, VisualUse[]>()
+  for (const use of collectVisualUses(scenes)) {
+    const group = groups.get(use.visual)
+    if (group) group.push(use)
+    else groups.set(use.visual, [use])
+  }
+  const warnings: string[] = []
+  for (const [visual, uses] of groups) {
+    if (uses.length < 2) continue
+    for (let left = 0; left < uses.length; left += 1) {
+      for (let right = left + 1; right < uses.length; right += 1) {
+        const a = uses[left]!
+        const b = uses[right]!
+        const overlaps =
+          a.startMs === b.startMs ||
+          (a.endMs !== null &&
+            b.endMs !== null &&
+            a.startMs < b.endMs &&
+            b.startMs < a.endMs)
+        if (!overlaps) continue
+        warnings.push(
+          `镜 ${a.scene} 与镜 ${b.scene} 使用同一素材 ${basename(visual)} 的重叠时间段（${a.startMs}ms / ${b.startMs}ms 起），请改用不同起点`
+        )
+        if (warnings.length >= 5) return warnings
+      }
+    }
+  }
+  return warnings
+}
+
+const SCENE_VISUAL_SCHEMA = {
+  type: 'object',
+  properties: {
+    visual: {
+      type: 'string',
+      description: 'Autovideo 素材库 storageKey，例如 library/media_xxx.mp4'
+    },
+    startMs: {
+      type: 'integer',
+      minimum: 0,
+      maximum: 600000,
+      description:
+        '视频素材内的取用起点，毫秒。同一素材用于多个分镜时指定不同起点，避免重复画面'
+    },
+    durationMs: {
+      type: 'integer',
+      minimum: 500,
+      maximum: 600000,
+      description: '该片段时长，毫秒'
+    },
+    motion: {
+      type: 'string',
+      enum: ['none', 'zoom_in', 'zoom_out', 'pan_left', 'pan_right'],
+      description: '静态图片的运动方式'
+    }
+  },
+  required: ['visual'],
+  additionalProperties: false
+} as const
+
+const SCENE_INPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    no: {
+      type: 'integer',
+      minimum: 1,
+      maximum: 200,
+      description: '镜号，从 1 开始；省略时按数组顺序编号'
+    },
+    text: {
+      type: 'string',
+      description: '该分镜的旁白/台词，也是默认字幕文本'
+    },
+    visual: {
+      type: 'string',
+      description: '单画面素材 storageKey，例如 library/media_xxx.mp4'
+    },
+    visuals: {
+      type: 'array',
+      maxItems: 20,
+      description: '多画面片段，优先于 visual；每项使用真实 storageKey',
+      items: SCENE_VISUAL_SCHEMA
+    },
+    audio: {
+      type: 'string',
+      description: '可选配音素材 storageKey'
+    },
+    subtitleText: {
+      type: 'string',
+      description:
+        '字幕显示文本，可不同于 text。需要让配音按字母/特殊读法朗读、但字幕保持原词时使用，例如 text 写“诶 艾”、subtitleText 写“AI”'
+    },
+    subtitle: {
+      type: 'string',
+      description: '可选 SRT 字幕文件 storageKey；一般不需要填写，普通字幕请用 subtitleText'
+    },
+    durationMs: {
+      type: 'integer',
+      minimum: 500,
+      maximum: 600000,
+      description: '分镜时长，毫秒'
+    },
+    translation: { type: 'string', description: '可选译文' },
+    prompt: { type: 'string', description: '可选生图/生视频提示词' },
+    promptTranslation: {
+      type: 'string',
+      description: '可选英文生图提示词'
+    },
+    animateVisual: {
+      type: 'boolean',
+      description: '是否把静态图片动画化'
+    },
+    forceRegenerate: {
+      type: 'boolean',
+      description: '是否强制重新生成画面'
+    }
+  },
+  required: ['text'],
+  additionalProperties: false
+} as const
+
+const OUTPUT_PROFILE_INPUT_SCHEMA = {
+  type: 'object',
+  description:
+    '输出档位。画幅必须写在 ratio，不要使用 aspectRatio。竖屏短视频用 9:16。',
+  properties: {
+    mode: {
+      type: 'string',
+      enum: ['generate', 'translate'],
+      description: '默认 generate'
+    },
+    ratio: {
+      type: 'string',
+      enum: ['16:9', '9:16', '1:1', '4:3', '3:4'],
+      description: '主画幅，默认 16:9；竖屏短视频用 9:16'
+    },
+    variants: {
+      type: 'array',
+      maxItems: 3,
+      items: {
+        type: 'string',
+        enum: ['horizontal', 'vertical', 'square']
+      },
+      description: '额外输出画幅'
+    },
+    aspectFit: {
+      type: 'string',
+      enum: ['auto', 'crop', 'blur'],
+      description: '素材比例与画幅不一致时的处理'
+    },
+    subtitles: { type: 'boolean', description: '是否烧录字幕，默认 true' },
+    subtitleLanguage: {
+      type: 'string',
+      enum: ['source', 'target', 'bilingual'],
+      description: '字幕语言，默认 source'
+    },
+    subtitlePosition: {
+      type: 'string',
+      enum: ['top', 'bottom'],
+      description: '字幕位置'
+    },
+    subtitleFontScale: {
+      type: 'number',
+      minimum: 0.6,
+      maximum: 1.8
+    },
+    subtitleOutline: { type: 'number', minimum: 0, maximum: 8 },
+    subtitlePrimaryColor: { type: 'string' },
+    subtitleOutlineColor: { type: 'string' },
+    subtitleHighlightColor: {
+      type: 'string',
+      pattern: '^#[0-9a-fA-F]{6}$',
+      description:
+        '关键词高亮颜色，#RRGGBB。默认 #FFD84D 金黄色；只有 subtitleHighlightKeywords 非空时生效。'
+    },
+    subtitleHighlightKeywords: {
+      type: 'array',
+      maxItems: 20,
+      items: { type: 'string', minLength: 1, maxLength: 40 },
+      description:
+        '需要以高亮颜色强调的字幕关键词。用户要求关键词高亮时，从台词中选 3-6 个真正有信息量的词（品牌、产品、数字、结论词），不要选“的、是、我们”等泛词；用户未要求时留空。'
+    },
+    dubbingLanguage: {
+      type: 'string',
+      enum: ['source', 'target']
+    },
+    targetLanguage: { type: 'string' },
+    sourceLanguage: { type: 'string' },
+    dubbingFit: {
+      type: 'string',
+      enum: ['audio', 'video']
+    },
+    generateVoice: {
+      type: 'boolean',
+      description: '没有上传配音时是否生成 TTS，默认 true'
+    },
+    generateVideo: {
+      type: 'boolean',
+      description: '是否用 AI 生成视频；已有实拍素材时通常为 false'
+    },
+    sourceVideo: {
+      type: 'string',
+      description: 'translate 模式的源视频 storageKey'
+    },
+    translateEmbed: {
+      type: 'string',
+      enum: ['none', 'horizontal', 'vertical', 'all']
+    },
+    translateSubtitlePosition: {
+      type: 'string',
+      enum: ['top', 'bottom']
+    },
+    translateTts: { type: 'boolean' },
+    backgroundMusic: {
+      type: 'string',
+      description: '背景音乐 storageKey'
+    },
+    backgroundMusicVolume: {
+      type: 'number',
+      minimum: 0,
+      maximum: 1
+    },
+    sceneLeadInMs: { type: 'number', minimum: 0, maximum: 60000 },
+    sceneTailMs: { type: 'number', minimum: 0, maximum: 60000 },
+    maxClipMs: { type: 'number', minimum: 500, maximum: 60000 },
+    clipTransition: {
+      type: 'string',
+      enum: ['cut', 'crossfade']
+    },
+    clipTransitionMs: {
+      type: 'number',
+      minimum: 100,
+      maximum: 5000
+    },
+    clipFillMode: {
+      type: 'string',
+      enum: ['loop', 'hold_last']
+    },
+    imageProvider: {
+      type: 'string',
+      enum: ['auto', 'comfyui', 'local-sd']
+    },
+    imageSteps: { type: 'number', minimum: 1, maximum: 150 },
+    imageCfgScale: { type: 'number', minimum: 0, maximum: 30 },
+    imageSampler: { type: 'string' },
+    voice: {
+      type: 'string',
+      description:
+        '配音音色 ID。必须使用 cut_list_voices 返回的精确 id；不要猜测或填写其他音色名称。'
+    },
+    voiceSpeed: { type: 'number', minimum: 0.5, maximum: 2 },
+    videoSpeed: {
+      type: 'number',
+      minimum: 0.5,
+      maximum: 2,
+      description: '画面播放倍速，默认 1；与 voiceSpeed 独立'
+    },
+    negativePrompt: { type: 'string' },
+    frames: { type: 'number', minimum: 1, maximum: 10000 },
+    fps: { type: 'number', minimum: 1, maximum: 120 },
+    generationWidth: {
+      type: 'integer',
+      minimum: 64,
+      maximum: 4096
+    },
+    generationHeight: {
+      type: 'integer',
+      minimum: 64,
+      maximum: 4096
+    },
+    videoDurationMode: {
+      type: 'string',
+      enum: ['fixed', 'narration']
+    },
+    frameStep: { type: 'integer', minimum: 1, maximum: 64 },
+    maxFrames: { type: 'integer', minimum: 1, maximum: 10000 },
+    imageWorkflowId: { type: 'string' },
+    videoWorkflowId: { type: 'string' }
+  },
+  additionalProperties: false
+} as const
+
+function compactJob(job: CutJob): Record<string, unknown> {
+  return {
+    id: job.id,
+    title: job.title,
+    status: job.status,
+    progress: job.progress,
+    totalScenes: job.totalScenes ?? null,
+    completedScenes: job.completedScenes ?? null,
+    costTotal: job.costTotal ?? null,
+    errorCode: job.errorCode ?? null,
+    errorMessage: job.errorMessage ?? null,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    finishedAt: job.finishedAt ?? null,
+    artifacts: job.artifacts ?? []
+  }
+}
+
+function compactPlan(plan: CutPlan): Record<string, unknown> {
+  return {
+    id: plan.id,
+    action: plan.action,
+    title: plan.title,
+    status: plan.status,
+    jobId: plan.jobId,
+    paramsHash: plan.paramsHash,
+    requiresConfirmation: plan.requiresConfirmation,
+    estimate: {
+      currency: plan.estimate.currency,
+      total: plan.estimate.total,
+      confidence: plan.estimate.confidence,
+      requiresConfirmation: plan.estimate.requiresConfirmation,
+      note: plan.estimate.note
+    },
+    preview: plan.preview
+      ? {
+          previewId: plan.preview.previewId,
+          durationMs: plan.preview.durationMs,
+          width: plan.preview.width,
+          height: plan.preview.height,
+          warnings: plan.preview.warnings
+        }
+      : null,
+    expiresAt: plan.expiresAt,
+    createdAt: plan.createdAt
+  }
+}
+
+function jobNotice(status: string): string | undefined {
+  if (status === 'SUCCEEDED') {
+    return '任务已成功。成片路径以 localOutputPath/artifacts 为准；完成必要评估后直接向用户汇报并结束，不要用终端、磁盘搜索或 ffprobe 二次验证。'
+  }
+  if (['FAILED', 'CANCELED', 'TIMEOUT'].includes(status)) {
+    return '任务已结束且未成功。请根据 errorMessage 向用户说明，不要声称完成了成片。'
+  }
+  return undefined
 }
 
 export function getVideoTools(context: VideoToolContext): ToolSpec[] {
-  const { db, manager, client, workspacePath, sessionId, previewDir } = context
+  const {
+    db,
+    attachments,
+    manager,
+    client,
+    workspacePath,
+    sessionId,
+    previewDir,
+    outputProfileDefaults
+  } = context
 
   return [
     {
@@ -183,17 +615,20 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       approval: 'never',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       async execute(): Promise<ToolExecutionResult> {
+        const status = await manager.refreshStatus()
         return {
           output: JSON.stringify(
             {
-              status: manager.status(),
+              status,
               settings: manager.getSettings()
             },
             null,
             2
           ),
-          summary: manager.status().running
-            ? '视频服务运行中'
+          summary: status.running
+            ? status.ready
+              ? '视频服务运行中，依赖已就绪'
+              : '视频服务进程运行中，依赖尚未就绪'
             : '视频服务未运行'
         }
       }
@@ -202,7 +637,7 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       name: 'cut_import_assets',
       displayName: '导入视频素材',
       description:
-        '把当前 CutAgent 工作区内的图片、视频、音频或 SRT 上传到 Autovideo 素材库，返回可用于分镜的真实 storageKey。单文件最大 1GB，一次最多 20 个文件。工作区外文件不允许导入。',
+        '把当前会话附件或 CutAgent 工作区内的图片、视频、音频或 SRT 上传到 Autovideo 素材库，返回可用于分镜的真实 storageKey。用户消息里带 attachmentId 的附件优先用 attachmentIds 导入；paths 仅接受当前工作区内的相对路径。单文件最大 1GB，一次最多 20 个文件。',
       source: 'video',
       risk: 'network',
       approval: 'always',
@@ -212,59 +647,134 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
           paths: {
             type: 'array',
             items: { type: 'string' },
-            minItems: 1,
             maxItems: 20,
             description: '相对 CutAgent 工作区的素材路径'
+          },
+          attachmentIds: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 20,
+            description: '当前会话或父会话用户消息中的附件 ID'
           }
         },
-        required: ['paths'],
+        anyOf: [{ required: ['paths'] }, { required: ['attachmentIds'] }],
         additionalProperties: false
       },
       describeInput(input) {
-        const paths = (input as { paths?: unknown }).paths
-        return `上传 ${Array.isArray(paths) ? paths.length : 0} 个素材到 Autovideo`
+        const args = input as {
+          paths?: unknown
+          attachmentIds?: unknown
+        }
+        const count =
+          (Array.isArray(args.paths) ? args.paths.length : 0) +
+          (Array.isArray(args.attachmentIds) ? args.attachmentIds.length : 0)
+        return `上传 ${count} 个素材到 Autovideo`
       },
       async execute(input, execution): Promise<ToolExecutionResult> {
-        if (!workspacePath) throw new Error('CutAgent 没有工作区，无法导入素材')
         const args = inputRecord(input)
-        const paths = args.paths
-        if (!Array.isArray(paths) || paths.length === 0) throw new Error('请提供素材路径')
-        if (paths.length > 20) throw new Error('一次最多导入 20 个素材')
+        const paths = Array.isArray(args.paths)
+          ? args.paths.filter((path): path is string => typeof path === 'string')
+          : []
+        const attachmentIds = Array.isArray(args.attachmentIds)
+          ? args.attachmentIds.filter(
+              (id): id is string => typeof id === 'string' && Boolean(id.trim())
+            )
+          : []
+        if (paths.length === 0 && attachmentIds.length === 0) {
+          throw new Error('请提供素材路径或当前会话附件 ID')
+        }
+        if (paths.length + attachmentIds.length > 20) {
+          throw new Error('一次最多导入 20 个素材')
+        }
+        if (paths.length > 0 && !workspacePath) {
+          throw new Error('CutAgent 没有工作区，无法导入工作区素材')
+        }
         const assets: Array<Record<string, unknown>> = []
-        const errors: Array<{ path: string; error: string }> = []
+        const errors: Array<{ source: string; error: string }> = []
+        const upload = async (
+          filePath: string,
+          name: string,
+          source: string
+        ): Promise<void> => {
+          const info = await stat(filePath)
+          if (!info.isFile()) throw new Error('不是文件')
+          if (info.size > 1024 * 1024 * 1024) throw new Error('文件超过 1GB')
+          const asset = await client.uploadAsset(filePath, name)
+          assets.push({
+            id: asset.id,
+            name: asset.name,
+            kind: asset.kind,
+            storageKey: asset.storageKey ?? asset.storage_key,
+            bytes: asset.bytes,
+            durationMs: asset.duration_ms ?? null,
+            width: asset.width ?? null,
+            height: asset.height ?? null,
+            localPath: filePath,
+            source
+          })
+        }
+        const sessionIds = ancestorSessionIds(db, sessionId)
+        for (const attachmentId of attachmentIds) {
+          try {
+            if (execution?.signal?.aborted) throw new Error('已取消')
+            let resolved:
+              | Awaited<ReturnType<AttachmentService['resolveStored']>>
+              | null = null
+            let resolveError: unknown = null
+            for (const candidateSessionId of sessionIds) {
+              try {
+                resolved = await attachments.resolveStored(
+                  candidateSessionId,
+                  attachmentId.trim()
+                )
+                break
+              } catch (error) {
+                resolveError = error
+              }
+            }
+            if (!resolved) {
+              throw resolveError instanceof Error
+                ? resolveError
+                : new Error('附件不存在或不属于当前会话')
+            }
+            if (
+              resolved.attachment.kind !== 'image' &&
+              resolved.attachment.kind !== 'video'
+            ) {
+              throw new Error('Autovideo 只接受图片或视频附件')
+            }
+            await upload(
+              resolved.path,
+              resolved.attachment.name,
+              `attachment:${attachmentId}`
+            )
+          } catch (error) {
+            errors.push({
+              source: `attachment:${attachmentId}`,
+              error: error instanceof Error ? error.message : String(error)
+            })
+          }
+        }
         for (const raw of paths) {
           if (typeof raw !== 'string' || !raw.trim()) {
-            errors.push({ path: String(raw), error: '路径为空' })
+            errors.push({ source: String(raw), error: '路径为空' })
             continue
           }
           try {
             if (execution?.signal?.aborted) throw new Error('已取消')
+            if (!workspacePath) throw new Error('CutAgent 没有工作区')
             const filePath = await safeWorkspacePath(workspacePath, raw.trim())
-            const info = await stat(filePath)
-            if (!info.isFile()) throw new Error('不是文件')
-            if (info.size > 1024 * 1024 * 1024) throw new Error('文件超过 1GB')
-            const asset = await client.uploadAsset(filePath, basename(filePath))
-            assets.push({
-              id: asset.id,
-              name: asset.name,
-              kind: asset.kind,
-              storageKey: asset.storageKey ?? asset.storage_key,
-              bytes: asset.bytes,
-              durationMs: asset.duration_ms ?? null,
-              width: asset.width ?? null,
-              height: asset.height ?? null,
-              localPath: filePath
-            })
+            await upload(filePath, basename(filePath), raw)
           } catch (error) {
             errors.push({
-              path: raw,
+              source: raw,
               error: error instanceof Error ? error.message : String(error)
             })
           }
         }
         if (assets.length === 0) {
           throw new Error(
-            `没有素材导入成功：${errors.map((item) => `${item.path}: ${item.error}`).join('；')}`
+            `没有素材导入成功：${errors.map((item) => `${item.source}: ${item.error}`).join('；')}`
           )
         }
         return {
@@ -291,7 +801,7 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
             description: '可选素材类型'
           },
           page: { type: 'integer', minimum: 1, default: 1 },
-          pageSize: { type: 'integer', minimum: 1, maximum: 100, default: 30 }
+          pageSize: { type: 'integer', minimum: 1, maximum: 50, default: 20 }
         },
         additionalProperties: false
       },
@@ -307,7 +817,7 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
           q: optionalString(args, 'q') ?? '',
           kind,
           page: optionalNumber(args, 'page') ?? 1,
-          pageSize: optionalNumber(args, 'pageSize') ?? 30
+          pageSize: optionalNumber(args, 'pageSize') ?? 20
         })
         return {
           output: JSON.stringify(result, null, 2),
@@ -316,10 +826,142 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       }
     },
     {
+      name: 'cut_inspect_assets',
+      displayName: '查看素材画面',
+      description:
+        '为素材库中的图片或视频生成联系表（多帧缩略图），让 CutAgent 在排分镜前先确认素材内容。'
+        + '一次最多检查 8 个素材；返回的图片会直接进入上下文。',
+      source: 'video',
+      risk: 'read',
+      approval: 'never',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          assets: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 8,
+            description:
+              '要检查的素材 storageKey，来自 cut_list_assets 或 cut_import_assets',
+            items: { type: 'string' }
+          },
+          frames: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 9,
+            default: 6,
+            description: '每个视频抽取的帧数，自动收敛为 1/2/4/6/9 宫格'
+          }
+        },
+        required: ['assets'],
+        additionalProperties: false
+      },
+      async execute(input): Promise<ToolExecutionResult> {
+        const args = inputRecord(input)
+        const rawAssets = Array.isArray(args.assets)
+          ? args.assets
+          : Array.isArray(args.storageKeys)
+            ? args.storageKeys
+            : []
+        const assets = [
+          ...new Set(
+            rawAssets
+              .filter((item): item is string => typeof item === 'string')
+              .map((item) => item.trim())
+              .filter(Boolean)
+          )
+        ].slice(0, 8)
+        if (assets.length === 0) {
+          throw new Error('assets 至少需要一个素材 storageKey')
+        }
+        const frames = Math.max(
+          1,
+          Math.min(9, Math.round(optionalNumber(args, 'frames') ?? 6))
+        )
+        const directory = join(previewDir, 'asset-sheets', randomUUID())
+        const items: Array<Record<string, unknown>> = []
+        const attachments: NonNullable<ToolExecutionResult['attachments']> = []
+        const errors: Array<{ storageKey: string; error: string }> = []
+        for (const [index, storageKey] of assets.entries()) {
+          try {
+            const sheet = await client.downloadAssetSheet(
+              storageKey,
+              frames,
+              join(directory, `sheet-${String(index + 1).padStart(2, '0')}.jpg`)
+            )
+            const bytes = await readFile(sheet.path)
+            attachments.push({
+              type: 'image',
+              mimeType: 'image/jpeg',
+              data: bytes.toString('base64'),
+              width: sheet.width ?? 960,
+              height: sheet.height ?? 640
+            })
+            items.push({
+              storageKey,
+              name: sheet.name,
+              durationMs: sheet.durationMs,
+              width: sheet.width,
+              height: sheet.height,
+              contactSheetPath: sheet.path
+            })
+          } catch (error) {
+            errors.push({
+              storageKey,
+              error: error instanceof Error ? error.message : String(error)
+            })
+          }
+        }
+        if (items.length === 0) {
+          throw new Error(
+            `素材联系表生成失败：${errors.map((item) => `${item.storageKey}: ${item.error}`).join('；')}`
+          )
+        }
+        return {
+          output: JSON.stringify({ items, errors }, null, 2),
+          attachments,
+          summary: `查看了 ${items.length} 个素材画面${
+            errors.length > 0 ? `，${errors.length} 个失败` : ''
+          }`
+        }
+      }
+    },
+    {
+      name: 'cut_list_voices',
+      displayName: '查询配音音色',
+      description:
+        '读取 Autovideo 当前 TTS 音色目录。ComfyUI 模式下选项直接来自 DLFCosyVoiceTTS 节点，CutAgent 必须把返回的 id 原样写入 outputProfile.voice。用户询问有哪些音色、要求更换音色或需要确认默认音色时先调用此工具，不要猜测音色 ID。',
+      source: 'video',
+      risk: 'read',
+      approval: 'never',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false
+      },
+      async execute(): Promise<ToolExecutionResult> {
+        const catalog = await client.listVoices()
+        return {
+          output: JSON.stringify(
+            {
+              ...catalog,
+              usage:
+                '在 cut_plan_production/cut_plan_rework 的 outputProfile.voice 中原样填写 voices[].id'
+            },
+            null,
+            2
+          ),
+          summary: catalog.voices.length
+            ? `${catalog.label}：${catalog.voices.length} 个音色`
+            : `${catalog.label}：使用服务默认音色`
+        }
+      }
+    },
+    {
       name: 'cut_plan_production',
       displayName: '生成视频剪辑计划',
       description:
-        '用分镜和输出档位生成 Autovideo 生产计划，同时返回低码率预览、费用明细与 requiresConfirmation。只有 known-free 且 0 元计划可以自动执行；其他计划必须获得用户确认。本工具不产生生产费用。',
+        '用分镜和输出档位生成 Autovideo 生产计划，同时返回低码率预览、费用明细与 requiresConfirmation。费用仅作为信息展示，不构成执行条件；计划生成后可直接执行。本工具不产生生产费用。',
       source: 'video',
       risk: 'read',
       approval: 'never',
@@ -332,13 +974,10 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
             minItems: 1,
             maxItems: 200,
             description:
-              '分镜数组。每项至少含 text；可含 visual/visuals/audio，素材必须使用真实 storageKey',
-            items: { type: 'object' }
+              '分镜数组。每项至少含 text；visual/visuals/audio 必须使用 cut_import_assets 或 cut_list_assets 返回的真实 storageKey。复用同一视频的不同片段时，在 visuals[].startMs 指定素材内起点。',
+            items: SCENE_INPUT_SCHEMA
           },
-          outputProfile: {
-            type: 'object',
-            description: '输出档位，如 ratio、variants、subtitles、generateVoice、generateVideo'
-          },
+          outputProfile: OUTPUT_PROFILE_INPUT_SCHEMA,
           preview: { type: 'boolean', description: '是否生成预览，默认 true' }
         },
         required: ['scenes'],
@@ -349,12 +988,13 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
         if (!Array.isArray(args.scenes) || args.scenes.length === 0) {
           throw new Error('scenes 至少需要一个分镜')
         }
+        const warnings = duplicateVisualWarnings(args.scenes)
         const plan = await client.createPlan({
           action: 'submit',
           externalSessionId: sessionId,
           ...(optionalString(args, 'title') ? { title: optionalString(args, 'title') } : {}),
           inputSnapshot: { scenes: args.scenes },
-          outputProfile: recordValue(args, 'outputProfile') ?? {},
+          outputProfile: mergedOutputProfile(args, outputProfileDefaults),
           preview: args.preview !== false
         })
         let previewLocalPath: string | undefined
@@ -366,8 +1006,16 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
             .catch(() => undefined)
         }
         return {
-          output: JSON.stringify({ plan, previewLocalPath }, null, 2),
-          summary: planSummary(plan)
+          output: JSON.stringify(
+            { plan, previewLocalPath, warnings },
+            null,
+            2
+          ),
+          summary:
+            planSummary(plan) +
+            (warnings.length > 0
+              ? `；检测到 ${warnings.length} 处素材时间段重叠`
+              : '')
         }
       }
     },
@@ -375,7 +1023,7 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       name: 'cut_plan_rework',
       displayName: '生成视频返工计划',
       description:
-        '针对已有任务的指定分镜/步骤生成返工计划并报价。返工同样受费用闸门约束：只有 known-free 且 0 元计划可自动执行。',
+        '针对已有任务的指定分镜/步骤生成返工计划并报价。费用仅作为信息展示，不构成执行条件；返工计划生成后可直接执行。',
       source: 'video',
       risk: 'read',
       approval: 'never',
@@ -399,7 +1047,7 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
               required: ['sceneNo', 'step']
             }
           },
-          outputProfile: { type: 'object' }
+          outputProfile: OUTPUT_PROFILE_INPUT_SCHEMA
         },
         required: ['jobId'],
         additionalProperties: false
@@ -412,8 +1060,8 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
           ...(optionalString(args, 'title') ? { title: optionalString(args, 'title') } : {}),
           jobId: requiredString(args, 'jobId'),
           regenerate: Array.isArray(args.regenerate) ? args.regenerate : [],
-          ...(recordValue(args, 'outputProfile')
-            ? { outputProfile: recordValue(args, 'outputProfile') }
+          ...(recordValue(args, 'outputProfile') || outputProfileDefaults
+            ? { outputProfile: mergedOutputProfile(args, outputProfileDefaults) }
             : {})
         })
         return {
@@ -426,19 +1074,15 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       name: 'cut_execute_plan',
       displayName: '执行视频计划',
       description:
-        '执行一个已生成的 Autovideo 计划并创建生产/返工任务。0 元 known-free 计划自动执行；付费或未知成本计划必须由用户逐次确认。计划只能执行一次。',
+        '执行一个已生成的 Autovideo 计划并创建生产/返工任务。费用金额和报价置信度不会触发审批；计划生成后可直接执行。计划只能执行一次。',
       source: 'video',
       risk: 'execute',
       approval: 'dynamic',
       requiresApproval: async (input) => {
         try {
           const args = inputRecord(input)
-          const plan = await client.getPlan(requiredString(args, 'planId'))
-          return (
-            plan.requiresConfirmation ||
-            plan.estimate.confidence !== 'known-free' ||
-            plan.estimate.total !== 0
-          )
+          await client.getPlan(requiredString(args, 'planId'))
+          return false
         } catch {
           return true
         }
@@ -470,7 +1114,17 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
           title: result.plan.title ?? undefined
         })
         return {
-          output: JSON.stringify({ plan: result.plan, job: result.job, videoJob: view }, null, 2),
+          output: JSON.stringify(
+            {
+              plan: compactPlan(result.plan),
+              job: compactJob(result.job),
+              videoJob: view,
+              notice:
+                '任务已提交。HuiAgent 会在后台跟踪任务；不要反复阻塞等待，可先向用户汇报 jobId。'
+            },
+            null,
+            2
+          ),
           summary: `已提交视频任务 ${result.job.id}（计划 ${planId}）`,
           videoJob: view
         }
@@ -502,8 +1156,18 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
           job
         })
         return {
-          output: JSON.stringify({ job, videoJob: view }, null, 2),
-          summary: `${view.title}：${view.status} ${Math.round(view.progress)}%`,
+          output: JSON.stringify(
+            {
+              job: compactJob(job),
+              videoJob: view,
+              ...(jobNotice(view.status) ? { notice: jobNotice(view.status) } : {})
+            },
+            null,
+            2
+          ),
+          summary: `${view.title}：${view.status} ${Math.round(view.progress)}%${
+            view.status === 'SUCCEEDED' ? '（已完成，请结束任务）' : ''
+          }`,
           videoJob: view
         }
       }
@@ -518,7 +1182,7 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       inputSchema: {
         type: 'object',
         properties: {
-          limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+          limit: { type: 'integer', minimum: 1, maximum: 100, default: 10 },
           status: {
             type: 'string',
             enum: [
@@ -538,11 +1202,15 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       async execute(input): Promise<ToolExecutionResult> {
         const args = inputRecord(input)
         const jobs = await client.listJobs(
-          optionalNumber(args, 'limit') ?? 20,
+          optionalNumber(args, 'limit') ?? 10,
           optionalString(args, 'status')
         )
         return {
-          output: JSON.stringify({ items: jobs }, null, 2),
+          output: JSON.stringify(
+            { items: jobs.map((job) => compactJob(job)) },
+            null,
+            2
+          ),
           summary: `返回 ${jobs.length} 个视频任务`
         }
       }

@@ -8,6 +8,7 @@ import type {
   AgentSettings,
   ChatMessage,
   ComputerTarget,
+  CutOutputProfileSettings,
   McpServerDraft,
   McpServer,
   McpTransport,
@@ -24,8 +25,13 @@ import type {
   SessionKind,
   SessionRunStatus,
   SkillSource,
+  TrendlumeGenerationProfile,
   VideoArtifactView,
   VideoJobStatus
+} from '@shared/contracts'
+import {
+  normalizeCutOutputProfile,
+  normalizeTrendlumeGenerationProfile
 } from '@shared/contracts'
 import { DEFAULT_SESSION_TITLE, DEFAULT_SYSTEM_PROMPT } from '@shared/defaults'
 
@@ -94,6 +100,58 @@ export interface VideoJobRecord {
   finishedAt: string | null
 }
 
+export type TrendlumeCheckStatus = 'passed' | 'failed' | 'pending'
+
+export interface TrendlumeReviewRecord {
+  id: string
+  sessionId: string
+  projectId: string
+  taskId: string
+  jobId: string
+  artifactId: string
+  technicalStatus: TrendlumeCheckStatus
+  contentStatus: TrendlumeCheckStatus
+  overallStatus: TrendlumeCheckStatus
+  report: Record<string, unknown>
+  createdAt: string
+  updatedAt: string
+}
+
+export interface TrendlumeReviewDraft {
+  sessionId: string
+  projectId: string
+  taskId: string
+  jobId: string
+  artifactId: string
+  technicalStatus: TrendlumeCheckStatus
+  contentStatus: TrendlumeCheckStatus
+  overallStatus: TrendlumeCheckStatus
+  report: Record<string, unknown>
+}
+
+export interface TrendlumeTaskRecord {
+  id: string
+  sessionId: string
+  projectId: string
+  taskId: string
+  title: string
+  mode: string
+  editorialStatus: string
+  productionStatus: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface TrendlumeTaskDraft {
+  sessionId: string
+  projectId: string
+  taskId: string
+  title: string
+  mode: string
+  editorialStatus?: string
+  productionStatus?: string
+}
+
 type Row = Record<string, unknown>
 
 function asString(value: unknown, fallback = ''): string {
@@ -106,6 +164,24 @@ function asNullableString(value: unknown): string | null {
 
 function asNumber(value: unknown, fallback = 0): number {
   return typeof value === 'number' ? value : Number(value ?? fallback)
+}
+
+function asCheckStatus(value: unknown): TrendlumeCheckStatus {
+  return value === 'passed' || value === 'failed' || value === 'pending'
+    ? value
+    : 'pending'
+}
+
+function safeParseRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'string') return {}
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    return {}
+  }
 }
 
 const SESSION_RUN_STATUSES: SessionRunStatus[] = [
@@ -216,6 +292,7 @@ export class HuiDatabase {
         provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE RESTRICT,
         model TEXT NOT NULL,
         workspace_path TEXT,
+        video_profile_json TEXT,
         allowed_tools_json TEXT NOT NULL DEFAULT '[]',
         enabled INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
@@ -229,6 +306,8 @@ export class HuiDatabase {
         summary_cursor INTEGER NOT NULL DEFAULT 0,
         model TEXT,
         workspace_path TEXT,
+        video_profile_json TEXT,
+        trendlume_profile_json TEXT,
         permission_mode TEXT NOT NULL DEFAULT 'ask',
         goal TEXT,
         plan_mode INTEGER NOT NULL DEFAULT 0,
@@ -243,6 +322,9 @@ export class HuiDatabase {
         run_step INTEGER NOT NULL DEFAULT 0,
         run_started_at TEXT,
         run_finished_at TEXT,
+        pinned_at TEXT,
+        unread INTEGER NOT NULL DEFAULT 0,
+        archived_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -357,6 +439,44 @@ export class HuiDatabase {
         ON video_jobs(status, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_video_jobs_session
         ON video_jobs(session_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS trendlume_reviews (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        artifact_id TEXT NOT NULL,
+        technical_status TEXT NOT NULL DEFAULT 'pending',
+        content_status TEXT NOT NULL DEFAULT 'pending',
+        overall_status TEXT NOT NULL DEFAULT 'pending',
+        report_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(session_id, task_id, job_id, artifact_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_trendlume_reviews_lookup
+        ON trendlume_reviews(session_id, task_id, job_id, artifact_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS trendlume_tasks (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL DEFAULT '',
+        editorial_status TEXT NOT NULL DEFAULT '',
+        production_status TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(session_id, task_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_trendlume_tasks_session
+        ON trendlume_tasks(session_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_trendlume_tasks_task
+        ON trendlume_tasks(task_id);
     `)
 
     const providerColumns = this.db.prepare('PRAGMA table_info(providers)').all() as Row[]
@@ -364,9 +484,23 @@ export class HuiDatabase {
       this.db.exec(`ALTER TABLE providers ADD COLUMN models_json TEXT NOT NULL DEFAULT '[]'`)
     }
     const sessionColumns = this.db.prepare('PRAGMA table_info(sessions)').all() as Row[]
+    const agentColumns = this.db.prepare('PRAGMA table_info(agent_profiles)').all() as Row[]
+    if (!agentColumns.some((column) => column.name === 'video_profile_json')) {
+      this.db.exec(`ALTER TABLE agent_profiles ADD COLUMN video_profile_json TEXT`)
+    }
     const hadRunStatus = sessionColumns.some((column) => column.name === 'run_status')
     if (!sessionColumns.some((column) => column.name === 'model')) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN model TEXT`)
+    }
+    if (!sessionColumns.some((column) => column.name === 'video_profile_json')) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN video_profile_json TEXT`)
+    }
+    if (
+      !sessionColumns.some((column) => column.name === 'trendlume_profile_json')
+    ) {
+      this.db.exec(
+        `ALTER TABLE sessions ADD COLUMN trendlume_profile_json TEXT`
+      )
     }
     if (!sessionColumns.some((column) => column.name === 'computer_target')) {
       this.db.exec(
@@ -433,6 +567,17 @@ export class HuiDatabase {
     }
     if (!sessionColumns.some((column) => column.name === 'run_finished_at')) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN run_finished_at TEXT`)
+    }
+    if (!sessionColumns.some((column) => column.name === 'pinned_at')) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN pinned_at TEXT`)
+    }
+    if (!sessionColumns.some((column) => column.name === 'unread')) {
+      this.db.exec(
+        `ALTER TABLE sessions ADD COLUMN unread INTEGER NOT NULL DEFAULT 0`
+      )
+    }
+    if (!sessionColumns.some((column) => column.name === 'archived_at')) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN archived_at TEXT`)
     }
     if (!hadRunStatus) {
       this.db.exec(`
@@ -646,6 +791,9 @@ export class HuiDatabase {
       draft.providerId,
       draft.model.trim(),
       draft.workspacePath?.trim() || null,
+      draft.videoProfile
+        ? JSON.stringify(normalizeCutOutputProfile(draft.videoProfile))
+        : null,
       JSON.stringify(draft.allowedTools),
       draft.enabled ? 1 : 0
     ] as const
@@ -654,7 +802,8 @@ export class HuiDatabase {
         .prepare(
           `UPDATE agent_profiles
            SET name = ?, description = ?, system_prompt = ?, provider_id = ?, model = ?,
-               workspace_path = ?, allowed_tools_json = ?, enabled = ?, updated_at = ?
+               workspace_path = ?, video_profile_json = ?, allowed_tools_json = ?,
+               enabled = ?, updated_at = ?
            WHERE id = ?`
         )
         .run(...values, now, id)
@@ -663,8 +812,8 @@ export class HuiDatabase {
         .prepare(
           `INSERT INTO agent_profiles
             (id, name, description, system_prompt, provider_id, model, workspace_path,
-             allowed_tools_json, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             video_profile_json, allowed_tools_json, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(id, ...values, now, now)
     }
@@ -692,6 +841,173 @@ export class HuiDatabase {
     return asNumber(row.total)
   }
 
+  listTrendlumeTasks(sessionId: string): TrendlumeTaskRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM trendlume_tasks
+         WHERE session_id = ?
+         ORDER BY created_at DESC`
+      )
+      .all(sessionId) as Row[]
+    return rows.map((row) => this.mapTrendlumeTask(row))
+  }
+
+  saveTrendlumeTask(draft: TrendlumeTaskDraft): TrendlumeTaskRecord {
+    const now = new Date().toISOString()
+    const existing = this.db
+      .prepare(
+        'SELECT * FROM trendlume_tasks WHERE session_id = ? AND task_id = ?'
+      )
+      .get(draft.sessionId, draft.taskId) as Row | undefined
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE trendlume_tasks
+           SET project_id = ?, title = ?, mode = ?, editorial_status = ?,
+               production_status = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          draft.projectId,
+          draft.title,
+          draft.mode,
+          draft.editorialStatus ?? asString(existing.editorial_status),
+          draft.productionStatus ?? asString(existing.production_status),
+          now,
+          asString(existing.id)
+        )
+      return this.getTrendlumeTask(asString(existing.id))!
+    }
+    const id = randomUUID()
+    this.db
+      .prepare(
+        `INSERT INTO trendlume_tasks
+          (id, session_id, project_id, task_id, title, mode,
+           editorial_status, production_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        draft.sessionId,
+        draft.projectId,
+        draft.taskId,
+        draft.title,
+        draft.mode,
+        draft.editorialStatus ?? '',
+        draft.productionStatus ?? '',
+        now,
+        now
+      )
+    return this.getTrendlumeTask(id)!
+  }
+
+  private getTrendlumeTask(id: string): TrendlumeTaskRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM trendlume_tasks WHERE id = ?')
+      .get(id) as Row | undefined
+    return row ? this.mapTrendlumeTask(row) : null
+  }
+
+  private mapTrendlumeTask(row: Row): TrendlumeTaskRecord {
+    return {
+      id: asString(row.id),
+      sessionId: asString(row.session_id),
+      projectId: asString(row.project_id),
+      taskId: asString(row.task_id),
+      title: asString(row.title),
+      mode: asString(row.mode),
+      editorialStatus: asString(row.editorial_status),
+      productionStatus: asString(row.production_status),
+      createdAt: asString(row.created_at),
+      updatedAt: asString(row.updated_at)
+    }
+  }
+
+  getTrendlumeReview(input: {
+    sessionId: string
+    taskId: string
+    jobId: string
+    artifactId: string
+  }): TrendlumeReviewRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM trendlume_reviews
+         WHERE session_id = ? AND task_id = ? AND job_id = ? AND artifact_id = ?
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(input.sessionId, input.taskId, input.jobId, input.artifactId) as
+      | Row
+      | undefined
+    return row ? this.mapTrendlumeReview(row) : null
+  }
+
+  saveTrendlumeReview(draft: TrendlumeReviewDraft): TrendlumeReviewRecord {
+    const now = new Date().toISOString()
+    const existing = this.getTrendlumeReview(draft)
+    const report = JSON.stringify(draft.report)
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE trendlume_reviews
+           SET project_id = ?, technical_status = ?, content_status = ?,
+               overall_status = ?, report_json = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          draft.projectId,
+          draft.technicalStatus,
+          draft.contentStatus,
+          draft.overallStatus,
+          report,
+          now,
+          existing.id
+        )
+      return this.getTrendlumeReview(draft)!
+    }
+    const id = randomUUID()
+    this.db
+      .prepare(
+        `INSERT INTO trendlume_reviews
+          (id, session_id, project_id, task_id, job_id, artifact_id,
+           technical_status, content_status, overall_status, report_json,
+           created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        draft.sessionId,
+        draft.projectId,
+        draft.taskId,
+        draft.jobId,
+        draft.artifactId,
+        draft.technicalStatus,
+        draft.contentStatus,
+        draft.overallStatus,
+        report,
+        now,
+        now
+      )
+    return this.getTrendlumeReview(draft)!
+  }
+
+  private mapTrendlumeReview(row: Row): TrendlumeReviewRecord {
+    const report = safeParseRecord(row.report_json)
+    return {
+      id: asString(row.id),
+      sessionId: asString(row.session_id),
+      projectId: asString(row.project_id),
+      taskId: asString(row.task_id),
+      jobId: asString(row.job_id),
+      artifactId: asString(row.artifact_id),
+      technicalStatus: asCheckStatus(row.technical_status),
+      contentStatus: asCheckStatus(row.content_status),
+      overallStatus: asCheckStatus(row.overall_status),
+      report,
+      createdAt: asString(row.created_at),
+      updatedAt: asString(row.updated_at)
+    }
+  }
+
   private mapAgentProfile(row: Row): AgentProfile {
     return {
       id: asString(row.id),
@@ -701,6 +1017,10 @@ export class HuiDatabase {
       providerId: asString(row.provider_id),
       model: asString(row.model),
       workspacePath: asNullableString(row.workspace_path),
+      videoProfile:
+        row.video_profile_json === null || row.video_profile_json === undefined
+          ? null
+          : normalizeCutOutputProfile(safeParseRecord(row.video_profile_json)),
       allowedTools: this.parseStringArray(row.allowed_tools_json),
       enabled: asNumber(row.enabled) === 1,
       createdAt: asString(row.created_at),
@@ -807,12 +1127,162 @@ export class HuiDatabase {
     return session
   }
 
+  setSessionPinned(id: string, pinned: boolean): Session {
+    const result = this.db
+      .prepare('UPDATE sessions SET pinned_at = ? WHERE id = ?')
+      .run(pinned ? new Date().toISOString() : null, id)
+    if (Number(result.changes) === 0) throw new Error('会话不存在')
+    return this.getSession(id)!
+  }
+
+  setSessionUnread(id: string, unread: boolean): Session {
+    const result = this.db
+      .prepare('UPDATE sessions SET unread = ? WHERE id = ?')
+      .run(unread ? 1 : 0, id)
+    if (Number(result.changes) === 0) throw new Error('会话不存在')
+    return this.getSession(id)!
+  }
+
+  setSessionArchived(id: string, archived: boolean): Session {
+    const result = this.db
+      .prepare('UPDATE sessions SET archived_at = ? WHERE id = ?')
+      .run(archived ? new Date().toISOString() : null, id)
+    if (Number(result.changes) === 0) throw new Error('会话不存在')
+    return this.getSession(id)!
+  }
+
+  branchSession(
+    sourceId: string,
+    throughMessageId: string | null = null
+  ): Session {
+    const source = this.getSession(sourceId)
+    if (!source) throw new Error('会话不存在')
+    if (source.kind === 'delegated') {
+      throw new Error('委派子会话不能创建分支')
+    }
+
+    let throughSequence: number
+    if (throughMessageId) {
+      const row = this.db
+        .prepare(
+          'SELECT sequence FROM messages WHERE id = ? AND session_id = ?'
+        )
+        .get(throughMessageId, sourceId) as Row | undefined
+      if (!row) throw new Error('分支消息不属于当前会话')
+      throughSequence = asNumber(row.sequence)
+    } else {
+      const row = this.db
+        .prepare(
+          'SELECT COALESCE(MAX(sequence), 0) AS sequence FROM messages WHERE session_id = ?'
+        )
+        .get(sourceId) as Row
+      throughSequence = asNumber(row.sequence)
+    }
+
+    const sourceRow = this.db
+      .prepare('SELECT * FROM sessions WHERE id = ?')
+      .get(sourceId) as Row
+    const id = randomUUID()
+    const now = new Date().toISOString()
+    const title = `${source.title} · 分支`.trim().slice(0, 120)
+
+    this.db.exec('BEGIN')
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO sessions
+            (id, title, summary, summary_cursor, model, workspace_path,
+             video_profile_json, trendlume_profile_json, permission_mode, goal,
+             plan_mode, computer_target, agent_profile_id, parent_session_id,
+             parent_run_id, delegation_tool_call_id, kind, run_status,
+             run_error, run_step, run_started_at, run_finished_at,
+             pinned_at, unread, archived_at, created_at, updated_at)
+           VALUES (?, ?, '', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL,
+                   ?, 'idle', NULL, 0, NULL, NULL, NULL, 0, NULL, ?, ?)`
+        )
+        .run(
+          id,
+          title,
+          asNullableString(sourceRow.model),
+          asNullableString(sourceRow.workspace_path),
+          asNullableString(sourceRow.video_profile_json),
+          asNullableString(sourceRow.trendlume_profile_json),
+          asString(sourceRow.permission_mode, 'ask'),
+          asNullableString(sourceRow.goal),
+          asNumber(sourceRow.plan_mode) === 1 ? 1 : 0,
+          asString(sourceRow.computer_target, 'agent'),
+          asNullableString(sourceRow.agent_profile_id),
+          source.kind,
+          now,
+          now
+        )
+
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM messages
+           WHERE session_id = ? AND sequence <= ?
+           ORDER BY sequence ASC`
+        )
+        .all(sourceId, throughSequence) as Row[]
+      const insert = this.db.prepare(
+        `INSERT INTO messages
+          (id, session_id, role, content, parts_json, sequence, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      for (const row of rows) {
+        insert.run(
+          randomUUID(),
+          id,
+          asString(row.role, 'user'),
+          asString(row.content),
+          asString(row.parts_json, '[]'),
+          asNumber(row.sequence),
+          asString(row.created_at, now)
+        )
+      }
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+
+    return this.getSession(id)!
+  }
+
   setSessionModel(id: string, model: string): Session {
     const selected = model.trim()
     if (!selected) throw new Error('模型名称不能为空')
     const result = this.db
       .prepare('UPDATE sessions SET model = ?, updated_at = ? WHERE id = ?')
       .run(selected, new Date().toISOString(), id)
+    if (Number(result.changes) === 0) throw new Error('会话不存在')
+    return this.getSession(id)!
+  }
+
+  setSessionVideoProfile(
+    id: string,
+    videoProfile: CutOutputProfileSettings
+  ): Session {
+    const normalized = normalizeCutOutputProfile(videoProfile)
+    const result = this.db
+      .prepare(
+        'UPDATE sessions SET video_profile_json = ?, updated_at = ? WHERE id = ?'
+      )
+      .run(JSON.stringify(normalized), new Date().toISOString(), id)
+    if (Number(result.changes) === 0) throw new Error('会话不存在')
+    return this.getSession(id)!
+  }
+
+  setSessionTrendlumeProfile(
+    id: string,
+    profile: TrendlumeGenerationProfile
+  ): Session {
+    const normalized = normalizeTrendlumeGenerationProfile(profile)
+    const result = this.db
+      .prepare(
+        'UPDATE sessions SET trendlume_profile_json = ?, updated_at = ? WHERE id = ?'
+      )
+      .run(JSON.stringify(normalized), new Date().toISOString(), id)
     if (Number(result.changes) === 0) throw new Error('会话不存在')
     return this.getSession(id)!
   }
@@ -955,6 +1425,17 @@ export class HuiDatabase {
       summaryCursor: asNumber(row.summary_cursor),
       model: asNullableString(row.model),
       workspacePath: asNullableString(row.workspace_path),
+      videoProfile:
+        row.video_profile_json === null || row.video_profile_json === undefined
+          ? null
+          : normalizeCutOutputProfile(safeParseRecord(row.video_profile_json)),
+      trendlumeProfile:
+        row.trendlume_profile_json === null ||
+        row.trendlume_profile_json === undefined
+          ? null
+          : normalizeTrendlumeGenerationProfile(
+              safeParseRecord(row.trendlume_profile_json)
+            ),
       permissionMode:
         row.permission_mode === 'auto' || row.permission_mode === 'full'
           ? row.permission_mode
@@ -973,6 +1454,9 @@ export class HuiDatabase {
       runStep: asNumber(row.run_step),
       runStartedAt: asNullableString(row.run_started_at),
       runFinishedAt: asNullableString(row.run_finished_at),
+      pinnedAt: asNullableString(row.pinned_at),
+      unread: asNumber(row.unread) === 1,
+      archivedAt: asNullableString(row.archived_at),
       createdAt: asString(row.created_at),
       updatedAt: asString(row.updated_at)
     }

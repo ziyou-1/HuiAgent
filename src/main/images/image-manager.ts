@@ -12,9 +12,11 @@ import type { HuiDatabase } from '../db/database'
 import type { SecretStore } from '../security/secret-store'
 import type { ToolSpec } from '../tools/types'
 import { isExternalToolPath, resolveToolPath } from '../tools/workspace'
+import { fetchNetworkResource, readFetchBodyLimited } from '../web/safe-fetch'
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
-const MAX_IMAGE_EDGE = 2048
+const MAX_IMAGE_API_BYTES = 40 * 1024 * 1024
+const MAX_IMAGE_EDGE = 1024
 
 function inputObject(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -183,6 +185,12 @@ export class ImageManager {
           const key = this.getApiKey()
           if (!key) throw new Error('请先在设置中配置图像 API Key')
           const size = text(value.size, settings.defaultSize)
+          const requestSignal = context?.signal
+            ? AbortSignal.any([
+                context.signal,
+                AbortSignal.timeout(180_000)
+              ])
+            : AbortSignal.timeout(180_000)
           const response = await fetch(`${settings.baseUrl}/images/generations`, {
             method: 'POST',
             headers: {
@@ -196,9 +204,15 @@ export class ImageManager {
               n: 1,
               response_format: 'b64_json'
             }),
-            signal: AbortSignal.timeout(180_000)
+            signal: requestSignal
           })
-          const raw = await response.text()
+          const raw = (
+            await readFetchBodyLimited(
+              response,
+              MAX_IMAGE_API_BYTES,
+              '图片接口响应超过 40 MiB'
+            )
+          ).toString('utf8')
           if (!response.ok) {
             throw new Error(`图片生成失败：HTTP ${response.status}\n${raw.slice(0, 2_000)}`)
           }
@@ -216,11 +230,18 @@ export class ImageManager {
           if (item.b64_json) {
             bytes = Buffer.from(item.b64_json, 'base64')
           } else if (item.url) {
-            const download = await fetch(item.url, {
-              signal: AbortSignal.timeout(60_000)
+            const download = await fetchNetworkResource(item.url, {
+              allowPrivateNetwork:
+                this.db.getSetting('web.allowPrivateNetwork') === 'true',
+              maxBytes: MAX_IMAGE_BYTES,
+              timeoutMs: 60_000,
+              tooLargeMessage: '生成图片超过 20 MiB',
+              signal: context?.signal
             })
-            if (!download.ok) throw new Error(`图片下载失败：HTTP ${download.status}`)
-            bytes = Buffer.from(await download.arrayBuffer())
+            if (download.status < 200 || download.status >= 300) {
+              throw new Error(`图片下载失败：HTTP ${download.status}`)
+            }
+            bytes = download.body
           } else {
             throw new Error('图片接口返回既没有 b64_json 也没有 url')
           }
@@ -255,11 +276,11 @@ export class ImageManager {
         fit: 'inside',
         withoutEnlargement: true
       })
-      .png()
+      .jpeg({ quality: 82, mozjpeg: true })
       .toBuffer({ resolveWithObject: true })
     return {
       type: 'image',
-      mimeType: 'image/png',
+      mimeType: 'image/jpeg',
       data: output.data.toString('base64'),
       width: output.info.width,
       height: output.info.height

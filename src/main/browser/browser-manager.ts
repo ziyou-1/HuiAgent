@@ -59,6 +59,23 @@ interface SnapshotResult {
 
 const MAX_SCREENSHOT_EDGE = 1600
 
+function abortError(): DOMException {
+  return new DOMException('Aborted', 'AbortError')
+}
+
+export async function assertBrowserNetworkUrl(
+  rawUrl: string,
+  allowPrivateNetwork: boolean
+): Promise<void> {
+  const url = new URL(rawUrl)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    if (url.protocol === 'ws:') url.protocol = 'http:'
+    else if (url.protocol === 'wss:') url.protocol = 'https:'
+    else throw new Error(`浏览器不允许访问 ${url.protocol} 地址`)
+  }
+  await assertNetworkUrl(url.toString(), allowPrivateNetwork)
+}
+
 const SNAPSHOT_SCRIPT = `(() => {
   const selector = 'a,button,input,textarea,select,summary,[role],[contenteditable="true"]';
   document.querySelectorAll('[data-huiagent-ref]').forEach((node) => node.removeAttribute('data-huiagent-ref'));
@@ -115,11 +132,22 @@ export class BrowserManager {
     private readonly browserRoot: string
   ) {}
 
-  getTools(workspacePath: string | null): ToolSpec[] {
-    const profileKey = workspacePath ?? '__global__'
-    const snapshot = async (tabId?: string): Promise<string> => {
+  getTools(
+    workspacePath: string | null,
+    ownerSessionId = '__global__'
+  ): ToolSpec[] {
+    const profileKey =
+      ownerSessionId || workspacePath || '__global__'
+    const snapshot = async (
+      tabId?: string,
+      signal?: AbortSignal
+    ): Promise<string> => {
       const tab = await this.getTab(profileKey, workspacePath, tabId)
-      const value = (await tab.page.evaluate(SNAPSHOT_SCRIPT)) as SnapshotResult
+      const value = (await this.cancellable(
+        signal,
+        tab.page.evaluate(SNAPSHOT_SCRIPT),
+        () => tab.page.close().catch(() => undefined)
+      )) as SnapshotResult
       return JSON.stringify(
         {
           tabId: tab.id,
@@ -153,7 +181,7 @@ export class BrowserManager {
         },
         describeInput: (input) =>
           `打开网页：${str(inputObject(input).url).slice(0, 300)}`,
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = inputObject(input)
           const url = str(value.url).trim()
           if (!url) throw new Error('缺少 URL')
@@ -164,11 +192,15 @@ export class BrowserManager {
             undefined,
             value.newTab === true
           )
-          await tab.page.goto(url, {
-            waitUntil: 'domcontentloaded',
-            timeout: 45_000
-          })
-          return snapshot(tab.id)
+          await this.cancellable(
+            context?.signal,
+            tab.page.goto(url, {
+              waitUntil: 'domcontentloaded',
+              timeout: 45_000
+            }),
+            () => tab.page.close().catch(() => undefined)
+          )
+          return snapshot(tab.id, context?.signal)
         }
       },
       {
@@ -187,7 +219,11 @@ export class BrowserManager {
           },
           additionalProperties: false
         },
-        execute: async (input) => snapshot(str(inputObject(input).tabId) || undefined)
+        execute: async (input, context) =>
+          snapshot(
+            str(inputObject(input).tabId) || undefined,
+            context?.signal
+          )
       },
       {
         name: 'browser_act',
@@ -226,7 +262,7 @@ export class BrowserManager {
           const value = inputObject(input)
           return `浏览器动作：${str(value.action)} ${str(value.ref)} ${str(value.text).slice(0, 120)}`.trim()
         },
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = inputObject(input)
           const action = str(value.action)
           const tab = await this.getTab(
@@ -238,30 +274,35 @@ export class BrowserManager {
           const locator = ref
             ? tab.page.locator(`[data-huiagent-ref="${ref.replace(/"/g, '')}"]`).first()
             : null
-          if (action === 'click') {
-            if (!locator) throw new Error('click 需要快照 ref')
-            await locator.click({ timeout: 20_000 })
-            await tab.page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => undefined)
-          } else if (action === 'fill') {
-            if (!locator) throw new Error('fill 需要快照 ref')
-            await locator.fill(str(value.text), { timeout: 20_000 })
-          } else if (action === 'select') {
-            if (!locator) throw new Error('select 需要快照 ref')
-            await locator.selectOption(str(value.text), { timeout: 20_000 })
-          } else if (action === 'press') {
-            await tab.page.keyboard.press(str(value.text) || 'Enter')
-          } else if (action === 'scroll') {
-            await tab.page.mouse.wheel(0, Number(value.amount ?? 700))
-          } else if (action === 'back') {
-            await tab.page.goBack({ waitUntil: 'domcontentloaded', timeout: 30_000 })
-          } else if (action === 'forward') {
-            await tab.page.goForward({ waitUntil: 'domcontentloaded', timeout: 30_000 })
-          } else if (action === 'reload') {
-            await tab.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 })
-          } else {
-            throw new Error(`不支持的浏览器动作：${action}`)
-          }
-          return snapshot(tab.id)
+          const actionTask = (async () => {
+            if (action === 'click') {
+              if (!locator) throw new Error('click 需要快照 ref')
+              await locator.click({ timeout: 20_000 })
+              await tab.page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => undefined)
+            } else if (action === 'fill') {
+              if (!locator) throw new Error('fill 需要快照 ref')
+              await locator.fill(str(value.text), { timeout: 20_000 })
+            } else if (action === 'select') {
+              if (!locator) throw new Error('select 需要快照 ref')
+              await locator.selectOption(str(value.text), { timeout: 20_000 })
+            } else if (action === 'press') {
+              await tab.page.keyboard.press(str(value.text) || 'Enter')
+            } else if (action === 'scroll') {
+              await tab.page.mouse.wheel(0, Number(value.amount ?? 700))
+            } else if (action === 'back') {
+              await tab.page.goBack({ waitUntil: 'domcontentloaded', timeout: 30_000 })
+            } else if (action === 'forward') {
+              await tab.page.goForward({ waitUntil: 'domcontentloaded', timeout: 30_000 })
+            } else if (action === 'reload') {
+              await tab.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 })
+            } else {
+              throw new Error(`不支持的浏览器动作：${action}`)
+            }
+          })()
+          await this.cancellable(context?.signal, actionTask, () =>
+            tab.page.close().catch(() => undefined)
+          )
+          return snapshot(tab.id, context?.signal)
         }
       },
       {
@@ -280,17 +321,21 @@ export class BrowserManager {
           },
           additionalProperties: false
         },
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = inputObject(input)
           const tab = await this.getTab(
             profileKey,
             workspacePath,
             str(value.tabId) || undefined
           )
-          const bytes = await tab.page.screenshot({
-            fullPage: value.fullPage === true,
-            type: 'png'
-          })
+          const bytes = await this.cancellable(
+            context?.signal,
+            tab.page.screenshot({
+              fullPage: value.fullPage === true,
+              type: 'png'
+            }),
+            () => tab.page.close().catch(() => undefined)
+          )
           const image = await sharp(bytes)
             .resize({
               width: MAX_SCREENSHOT_EDGE,
@@ -338,7 +383,7 @@ export class BrowserManager {
           required: ['action'],
           additionalProperties: false
         },
-        execute: async (input) => {
+        execute: async (input, context) => {
           const value = inputObject(input)
           const action = str(value.action)
           if (action === 'new') {
@@ -353,7 +398,13 @@ export class BrowserManager {
                 str(value.url),
                 this.web.getSettings().allowPrivateNetwork
               )
-              await tab.page.goto(str(value.url), { waitUntil: 'domcontentloaded' })
+              await this.cancellable(
+                context?.signal,
+                tab.page.goto(str(value.url), {
+                  waitUntil: 'domcontentloaded'
+                }),
+                () => tab.page.close().catch(() => undefined)
+              )
             }
           } else if (action === 'select') {
             await this.getTab(
@@ -482,6 +533,7 @@ export class BrowserManager {
       tabs: new Map(),
       activeTabId: null
     }
+    await this.installNetworkGuard(context)
     this.profiles.set(profileKey, state)
     context.on('page', (page) => this.bindPage(state, page))
     const pages = context.pages()
@@ -579,5 +631,85 @@ export class BrowserManager {
       'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
     ].filter((item): item is string => Boolean(item))
     return candidates.find((item) => existsSync(item)) ?? null
+  }
+
+  private async installNetworkGuard(context: BrowserContext): Promise<void> {
+    await context.route('**/*', async (route) => {
+      const raw = route.request().url()
+      let protocol: string
+      try {
+        protocol = new URL(raw).protocol
+      } catch {
+        await route.abort('blockedbyclient').catch(() => undefined)
+        return
+      }
+      if (
+        protocol === 'data:' ||
+        protocol === 'blob:' ||
+        protocol === 'about:'
+      ) {
+        await route.continue().catch(() => undefined)
+        return
+      }
+      try {
+        await assertBrowserNetworkUrl(
+          raw,
+          this.web.getSettings().allowPrivateNetwork
+        )
+        await route.continue()
+      } catch {
+        await route.abort('blockedbyclient').catch(() => undefined)
+      }
+    })
+    try {
+      await context.routeWebSocket('**/*', async (webSocket) => {
+        try {
+          await assertBrowserNetworkUrl(
+            webSocket.url(),
+            this.web.getSettings().allowPrivateNetwork
+          )
+          webSocket.connectToServer()
+        } catch {
+          await webSocket.close({
+            code: 1008,
+            reason: 'Blocked by HuiAgent network policy'
+          }).catch(() => undefined)
+        }
+      })
+    } catch {
+      // Older Playwright/Edge builds may not support WebSocket routing.
+    }
+  }
+
+  private async cancellable<T>(
+    signal: AbortSignal | undefined,
+    task: Promise<T>,
+    onAbort: () => Promise<void>
+  ): Promise<T> {
+    if (!signal) return task
+    if (signal.aborted) {
+      await onAbort()
+      throw abortError()
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false
+      const finish = (error?: unknown, value?: T): void => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbortSignal)
+        if (error) reject(error)
+        else resolve(value as T)
+      }
+      const onAbortSignal = (): void => {
+        void onAbort().catch(() => undefined).finally(() => {
+          finish(abortError())
+        })
+      }
+      signal.addEventListener('abort', onAbortSignal, { once: true })
+      task.then(
+        (value) => finish(undefined, value),
+        (error) => finish(error)
+      )
+    })
   }
 }

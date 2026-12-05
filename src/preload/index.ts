@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
   AttachmentImagePreview,
   AgentProfileDraft,
@@ -7,12 +7,13 @@ import type {
   ChatEvent,
   ChatDirectToolInput,
   ChatSendInput,
+  ClipboardFileInput,
   ClipboardImageInput,
-  ComputerActInput,
   ComputerAction,
   ComputerObserveInput,
   ComputerStatus,
   ComputerTarget,
+  CutOutputProfileSettings,
   FeedbackInput,
   FileAttachment,
   GitHubSkillInstallInput,
@@ -23,6 +24,9 @@ import type {
   PermissionMode,
   ProviderDraft,
   SearchSettingsDraft,
+  TrendlumeGenerationProfile,
+  TrendlumeSettings,
+  UserQuestionAnswerInput,
   VideoServiceSettings,
   VideoServiceStatus
 } from '@shared/contracts'
@@ -52,7 +56,19 @@ const api: HuiApi = {
     create: (agentProfileId?: string | null, workspacePath?: string | null) =>
       ipcRenderer.invoke('session:create', agentProfileId, workspacePath),
     rename: (id: string, title: string) => ipcRenderer.invoke('session:rename', id, title),
+    setPinned: (id: string, pinned: boolean) =>
+      ipcRenderer.invoke('session:set-pinned', id, pinned),
+    setUnread: (id: string, unread: boolean) =>
+      ipcRenderer.invoke('session:set-unread', id, unread),
+    setArchived: (id: string, archived: boolean) =>
+      ipcRenderer.invoke('session:set-archived', id, archived),
+    branch: (id: string, throughMessageId?: string | null) =>
+      ipcRenderer.invoke('session:branch', id, throughMessageId),
     setModel: (id: string, model: string) => ipcRenderer.invoke('session:set-model', id, model),
+    setVideoProfile: (id: string, videoProfile: CutOutputProfileSettings) =>
+      ipcRenderer.invoke('session:set-video-profile', id, videoProfile),
+    setTrendlumeProfile: (id: string, profile: TrendlumeGenerationProfile) =>
+      ipcRenderer.invoke('session:set-trendlume-profile', id, profile),
     setGoal: (id: string, goal: string | null) =>
       ipcRenderer.invoke('session:set-goal', id, goal),
     setPlanMode: (id: string, enabled: boolean) =>
@@ -79,6 +95,7 @@ const api: HuiApi = {
     getSettings: () => ipcRenderer.invoke('video:settings-get'),
     saveSettings: (settings: VideoServiceSettings) =>
       ipcRenderer.invoke('video:settings-save', settings),
+    voices: () => ipcRenderer.invoke('video:voices'),
     status: () => ipcRenderer.invoke('video:status'),
     test: () => ipcRenderer.invoke('video:test'),
     start: () => ipcRenderer.invoke('video:start'),
@@ -102,6 +119,19 @@ const api: HuiApi = {
       return () => ipcRenderer.removeListener('video:open-session', wrapped)
     }
   },
+  trendlume: {
+    getSettings: () => ipcRenderer.invoke('trendlume:settings-get'),
+    saveSettings: (settings: TrendlumeSettings) =>
+      ipcRenderer.invoke('trendlume:settings-save', settings),
+    test: () => ipcRenderer.invoke('trendlume:test'),
+    openOutput: () => ipcRenderer.invoke('trendlume:open-output'),
+    listSessionTasks: (sessionId: string) =>
+      ipcRenderer.invoke('trendlume:session-tasks', sessionId),
+    getGenerationCatalog: () =>
+      ipcRenderer.invoke('trendlume:generation-catalog'),
+    listVoices: (providerId?: string) =>
+      ipcRenderer.invoke('trendlume:list-voices', providerId)
+  },
   chat: {
     send: (input: ChatSendInput) => ipcRenderer.invoke('chat:send', input),
     runTool: (input: ChatDirectToolInput) =>
@@ -110,6 +140,8 @@ const api: HuiApi = {
     tools: (sessionId: string) => ipcRenderer.invoke('chat:tools', sessionId),
     stop: (runId: string) => ipcRenderer.invoke('chat:stop', runId),
     approve: (input: ApprovalInput) => ipcRenderer.invoke('chat:approve', input),
+    answerQuestion: (input: UserQuestionAnswerInput) =>
+      ipcRenderer.invoke('chat:answer-question', input),
     revokeComputerGrant: (runId: string) =>
       ipcRenderer.invoke('chat:revoke-computer-grant', runId),
     onEvent: (listener: (event: ChatEvent) => void) => {
@@ -129,8 +161,19 @@ const api: HuiApi = {
   },
   files: {
     pick: (sessionId: string | null) => ipcRenderer.invoke('files:pick', sessionId),
+    ingestPaths: (paths: string[]) =>
+      ipcRenderer.invoke('files:ingest-paths', paths),
     ingestClipboardImage: (input: ClipboardImageInput) =>
       ipcRenderer.invoke('files:ingest-clipboard-image', input),
+    ingestClipboardFile: (input: ClipboardFileInput) =>
+      ipcRenderer.invoke('files:ingest-clipboard-file', input),
+    pathForFile: (file: File) => {
+      try {
+        return webUtils.getPathForFile(file)
+      } catch {
+        return ''
+      }
+    },
     imagePreview: (
       attachment: FileAttachment,
       maxDimension?: number
@@ -199,10 +242,12 @@ const api: HuiApi = {
       ipcRenderer.invoke('lsp:set-enabled', id, enabled)
   },
   terminals: {
-    list: () => ipcRenderer.invoke('terminal:list'),
-    output: (id: string, cursor?: number) =>
-      ipcRenderer.invoke('terminal:output', id, cursor),
-    terminate: (id: string) => ipcRenderer.invoke('terminal:terminate', id)
+    list: (sessionId?: string) =>
+      ipcRenderer.invoke('terminal:list', sessionId),
+    output: (id: string, cursor?: number, sessionId?: string) =>
+      ipcRenderer.invoke('terminal:output', id, cursor, sessionId),
+    terminate: (id: string, sessionId?: string) =>
+      ipcRenderer.invoke('terminal:terminate', id, sessionId)
   },
   computer: {
     status: (sessionId: string) => ipcRenderer.invoke('computer:status', sessionId),
@@ -225,8 +270,6 @@ const api: HuiApi = {
     frame: (sessionId: string) => ipcRenderer.invoke('computer:frame', sessionId),
     observe: (sessionId: string, input?: ComputerObserveInput) =>
       ipcRenderer.invoke('computer:observe', sessionId, input),
-    act: (sessionId: string, input: ComputerActInput) =>
-      ipcRenderer.invoke('computer:act', sessionId, input),
     input: (sessionId: string, action: ComputerAction) =>
       ipcRenderer.invoke('computer:input', sessionId, action),
     zoom: (

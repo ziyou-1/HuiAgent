@@ -84,7 +84,7 @@ export class OfficeManager {
         execute: async (input, context) => {
           const value = inputObject(input)
           const target = (await resolvePath(str(value.path), false, context)).target
-          return this.call('inspect', { path: target })
+          return this.call('inspect', { path: target }, context?.signal)
         }
       },
       {
@@ -121,7 +121,7 @@ export class OfficeManager {
         execute: async (input, context) => {
           const value = inputObject(input)
           const target = (await resolvePath(str(value.path), false, context)).target
-          return this.call('read', { ...value, path: target })
+          return this.call('read', { ...value, path: target }, context?.signal)
         }
       },
       {
@@ -178,7 +178,7 @@ export class OfficeManager {
           const value = inputObject(input)
           const target = (await resolvePath(str(value.path), true, context)).target
           await mkdir(dirname(target), { recursive: true })
-          return this.call('create', { ...value, path: target })
+          return this.call('create', { ...value, path: target }, context?.signal)
         }
       },
       {
@@ -244,7 +244,7 @@ export class OfficeManager {
         execute: async (input, context) => {
           const value = inputObject(input)
           const target = (await resolvePath(str(value.path), true, context)).target
-          return this.call('edit', { ...value, path: target })
+          return this.call('edit', { ...value, path: target }, context?.signal)
         }
       },
       {
@@ -276,10 +276,14 @@ export class OfficeManager {
             : join(this.artifactsDir, `${Date.now()}.pdf`)
           await mkdir(dirname(output), { recursive: true })
           const outputDir = dirname(output)
-          const raw = await this.callRaw('convert', {
-            path: source,
-            outputDir
-          })
+          const raw = await this.callRaw(
+            'convert',
+            {
+              path: source,
+              outputDir
+            },
+            context?.signal
+          )
           const result = raw.result as { path?: string } | undefined
           if (!result?.path) throw new Error('转换没有返回输出文件')
           if (result.path !== output) {
@@ -318,11 +322,15 @@ export class OfficeManager {
             `render-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
           )
           await mkdir(outputDir, { recursive: true })
-          const raw = await this.callRaw('render', {
-            path: source,
-            pages: Array.isArray(value.pages) ? value.pages : [1],
-            outputDir
-          })
+          const raw = await this.callRaw(
+            'render',
+            {
+              path: source,
+              pages: Array.isArray(value.pages) ? value.pages : [1],
+              outputDir
+            },
+            context?.signal
+          )
           const result = raw.result as { images?: string[] } | undefined
           const images = result?.images ?? []
           if (images.length === 0) throw new Error('没有生成页面图片')
@@ -356,14 +364,19 @@ export class OfficeManager {
     ]
   }
 
-  private async call(action: string, input: Record<string, unknown>): Promise<string> {
-    const raw = await this.callRaw(action, input)
+  private async call(
+    action: string,
+    input: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const raw = await this.callRaw(action, input, signal)
     return JSON.stringify(raw, null, 2)
   }
 
   private async callRaw(
     action: string,
-    input: Record<string, unknown>
+    input: Record<string, unknown>,
+    signal?: AbortSignal
   ): Promise<OfficeBridgeResult> {
     const python = join(this.runtimeRoot, 'venv', 'Scripts', 'python.exe')
     try {
@@ -377,7 +390,8 @@ export class OfficeManager {
       timeoutMs: 180_000,
       maxOutputChars: 200_000,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-      input: JSON.stringify({ action, ...input })
+      input: JSON.stringify({ action, ...input }),
+      signal
     })
     let parsed: OfficeBridgeResult
     try {

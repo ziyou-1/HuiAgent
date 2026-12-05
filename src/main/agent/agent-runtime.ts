@@ -8,6 +8,7 @@ import {
   type ToolSet
 } from 'ai'
 import type {
+  AgentProfile,
   AgentToolOption,
   ApprovalDecision,
   ApprovalInput,
@@ -16,15 +17,18 @@ import type {
   ChatMessage,
   ChatSendInput,
   ChatSendResult,
+  CutOutputProfileSettings,
   DelegationRef,
   MessagePart,
   PermissionMode,
   Session,
-  ToolPart
+  TrendlumeGenerationProfile,
+  ToolPart,
+  UserQuestion,
+  UserQuestionAnswerInput
 } from '@shared/contracts'
 import {
   DEFAULT_SESSION_TITLE,
-  MAX_DELEGATIONS_PER_RUN,
   MAX_PROMPT_SUMMARY_CHARS,
   SUMMARY_KEEP_MESSAGES,
   SUMMARY_TRIGGER_MESSAGES
@@ -56,9 +60,15 @@ import { getLocalTools } from '../tools/local-tools'
 import type { ToolExecutionContext, ToolSpec } from '../tools/types'
 import { AgentProfileService } from './agent-profile-service'
 import { ApprovalManager } from './approval-manager'
-import { AgentContextBuilder, type AgentContextConfig } from './context-builder'
+import { QuestionManager } from './question-manager'
+import {
+  AgentContextBuilder,
+  estimateMessageTokens,
+  type AgentContextConfig
+} from './context-builder'
 import { messageToPromptText } from './model-messages'
 import { toolNeedsApproval } from './permission-policy'
+import { normalizeToolInput } from './tool-input'
 import { isToolAllowedInPlanMode } from './plan-mode'
 import { isToolAllowed, toToolOption, toolAccessKey } from './tool-access'
 import {
@@ -68,13 +78,15 @@ import {
 import type { WebService } from '../web/web-service'
 import type { VideoRuntime } from '../video/video-runtime'
 import { CUT_AGENT_NAME } from '../video/tool-keys'
+import type { TrendlumeRuntime } from '../trendlume/trendlume-runtime'
+import {
+  VIDEO_CREATOR_AGENT_NAME,
+  VIDEO_CREATOR_VOICE_GUIDANCE
+} from '../trendlume/tool-keys'
 
-const COMPUTER_MAX_ACTIONS = 30
-const COMPUTER_MAX_OBSERVES = 12
-const COMPUTER_MAX_ZOOMS = 4
-const COMPUTER_RUN_TIMEOUT_MS = 10 * 60_000
 const COMPUTER_GRANT_IDLE_MS = 5 * 60_000
 const COMPUTER_GRANT_MAX_MS = 15 * 60_000
+const SUMMARY_TOKEN_TRIGGER = 30_000
 
 const GUI_COMMAND_PATTERN =
   /\b(SendKeys|mouse_event|SetCursorPos|SetForegroundWindow|CopyFromScreen|UIAutomation|pyautogui|AutoIt|nircmd)\b|Add-Type[\s\S]{0,400}user32/i
@@ -106,11 +118,6 @@ interface ComputerTaskGrant {
 }
 
 interface ComputerRunGuard {
-  startedAt: number
-  actions: number
-  observes: number
-  zooms: number
-  computerUsed: boolean
   lastFingerprint: string
   repeated: number
 }
@@ -127,6 +134,8 @@ interface AgentExecutionConfig {
   allowedTools: string[] | null
   permissionMode: PermissionMode
   planMode: boolean
+  videoProfile: CutOutputProfileSettings | null
+  trendlumeProfile: TrendlumeGenerationProfile | null
   model: ReturnType<ProviderService['getModel']>
 }
 
@@ -186,6 +195,7 @@ function inputText(
 export class AgentRuntime {
   private readonly activeRuns = new Map<string, ActiveRun>()
   private readonly approvals = new ApprovalManager()
+  private readonly questions = new QuestionManager()
   private readonly computerGrants = new Map<string, ComputerTaskGrant>()
   private readonly runGuards = new Map<string, ComputerRunGuard>()
   private readonly contextBuilder: AgentContextBuilder
@@ -208,6 +218,7 @@ export class AgentRuntime {
     private readonly terminal: TerminalManager,
     private readonly git: GitManager,
     private readonly video: VideoRuntime,
+    private readonly trendlume: TrendlumeRuntime,
     private readonly emit: (event: ChatEvent) => void
   ) {
     this.contextBuilder = new AgentContextBuilder(
@@ -270,11 +281,6 @@ export class AgentRuntime {
     }
     this.activeRuns.set(runId, run)
     this.runGuards.set(runId, {
-      startedAt: Date.now(),
-      actions: 0,
-      observes: 0,
-      zooms: 0,
-      computerUsed: false,
       lastFingerprint: '',
       repeated: 0
     })
@@ -296,6 +302,11 @@ export class AgentRuntime {
   approve(input: ApprovalInput): void {
     if (!this.activeRuns.has(input.runId)) throw new Error('当前任务已结束')
     this.approvals.resolve(input.runId, input.toolCallId, input.decision)
+  }
+
+  answerQuestion(input: UserQuestionAnswerInput): void {
+    if (!this.activeRuns.has(input.runId)) throw new Error('当前任务已结束')
+    this.questions.resolve(input.runId, input.toolCallId, input.answer)
   }
 
   async runTool(input: ChatDirectToolInput): Promise<ChatSendResult> {
@@ -351,11 +362,6 @@ export class AgentRuntime {
     const message = this.db.addMessage(session.id, 'assistant', [toolPart])
     this.activeRuns.set(runId, run)
     this.runGuards.set(runId, {
-      startedAt: Date.now(),
-      actions: 0,
-      observes: 0,
-      zooms: 0,
-      computerUsed: false,
       lastFingerprint: '',
       repeated: 0
     })
@@ -430,6 +436,16 @@ export class AgentRuntime {
           part.error = '审批请求已失效：该任务已结束或 HuiAgent 已重启'
           changed = true
         }
+        if (
+          part.type === 'tool' &&
+          part.status === 'running' &&
+          part.awaitingQuestion
+        ) {
+          part.status = 'cancelled'
+          delete part.awaitingQuestion
+          part.error = '提问已失效：该任务已结束或 HuiAgent 已重启'
+          changed = true
+        }
       }
       if (changed) this.db.updateMessage(message)
     }
@@ -467,6 +483,7 @@ export class AgentRuntime {
         continue
       }
       this.approvals.cancelRun(run.runId)
+      this.questions.cancelRun(run.runId)
       this.revokeComputerGrant(run.runId)
       run.controller.abort()
     }
@@ -475,6 +492,7 @@ export class AgentRuntime {
   stopAll(): void {
     for (const run of this.activeRuns.values()) {
       this.approvals.cancelRun(run.runId)
+      this.questions.cancelRun(run.runId)
       this.revokeComputerGrant(run.runId)
       run.controller.abort()
     }
@@ -489,15 +507,16 @@ export class AgentRuntime {
       ...this.memory.getTools(catalogWorkspace, '', null),
       ...this.mcp.getToolSpecs(),
       ...this.plugins.getToolSpecs(),
-      ...this.browser.getTools(workspacePath ?? null),
+      ...this.browser.getTools(workspacePath ?? null, '__catalog__'),
       ...this.web.getTools(),
       ...this.images.getTools(workspacePath ?? null, 'ask'),
       ...this.lsp.getTools(workspacePath ?? null),
       ...this.office.getTools(workspacePath ?? null, 'ask'),
-      ...this.terminal.getTools(workspacePath ?? null, 'ask'),
+      ...this.terminal.getTools(workspacePath ?? null, 'ask', '__catalog__'),
       ...this.git.getTools(workspacePath ?? null, 'ask'),
       ...getComputerTools(this.computer, ''),
-      ...this.video.getTools(workspacePath, '__tool_catalog__')
+      ...this.video.getTools(workspacePath, '__tool_catalog__'),
+      ...this.trendlume.getTools(workspacePath, '__tool_catalog__')
     ]
     const seen = new Set<string>()
     return specs
@@ -520,7 +539,7 @@ export class AgentRuntime {
     if (!session) throw new Error('会话不存在')
     if (session.agentProfileId) {
       const profile = this.agentProfiles.get(session.agentProfileId)
-      return profile?.workspacePath ?? session.workspacePath
+      return session.workspacePath ?? profile?.workspacePath ?? null
     }
     return session.workspacePath ?? this.db.getSettings().workspacePath
   }
@@ -642,7 +661,7 @@ export class AgentRuntime {
         messages: context.messages,
         tools: Object.keys(aiTools).length > 0 ? aiTools : undefined,
         temperature: session.computerTarget === 'host' ? 0.2 : 0.4,
-        maxOutputTokens: 4096,
+        maxOutputTokens: 8_192,
         maxRetries: 1,
         abortSignal: run.controller.signal
       })
@@ -669,6 +688,7 @@ export class AgentRuntime {
         }
         if (part.type === 'tool-call') {
           const spec = toolMap.get(part.toolName)
+          const input = normalizeToolInput(part.input)
           const toolPart: ToolPart = {
             type: 'tool',
             toolCallId: part.toolCallId,
@@ -676,8 +696,8 @@ export class AgentRuntime {
             displayName: spec?.displayName ?? part.toolName,
             source: spec?.source ?? 'local',
             risk: spec?.risk ?? 'read',
-            input: part.input,
-            summary: spec?.describeInput?.(part.input),
+            input,
+            summary: spec?.describeInput?.(input),
             target: spec?.target,
             status: 'pending'
           }
@@ -695,7 +715,6 @@ export class AgentRuntime {
           throw new DOMException('Aborted', 'AbortError')
         }
       }
-
       message.content = text
       this.db.updateMessage(message)
       this.emitRun(run, {
@@ -747,7 +766,7 @@ export class AgentRuntime {
         }
 
         if (spec.source === 'computer') {
-          this.enforceComputerBudget(run, spec.name, toolPart.input)
+          this.enforceComputerGuard(run, spec.name, toolPart.input)
         }
 
         if (risk && risk.risk !== 'safe') {
@@ -854,7 +873,8 @@ export class AgentRuntime {
                 type: 'message-update',
                 message: structuredClone(message)
               })
-            }
+            },
+            onQuestion: this.questionHandler(run, message, toolPart)
           })
           if (typeof result === 'string') {
             toolPart.output = result
@@ -897,6 +917,36 @@ export class AgentRuntime {
     )
   }
 
+  private questionHandler(
+    run: ActiveRun,
+    message: ChatMessage,
+    toolPart: ToolPart
+  ): (question: UserQuestion) => Promise<string | null> {
+    return async (question) => {
+      toolPart.awaitingQuestion = question
+      this.db.updateMessage(message)
+      this.emitRun(run, {
+        type: 'message-update',
+        message: structuredClone(message)
+      })
+      try {
+        return await this.questions.request(
+          run.runId,
+          toolPart.toolCallId,
+          question,
+          run.controller.signal
+        )
+      } finally {
+        delete toolPart.awaitingQuestion
+        this.db.updateMessage(message)
+        this.emitRun(run, {
+          type: 'message-update',
+          message: structuredClone(message)
+        })
+      }
+    }
+  }
+
   private async executeDirectTool(
     run: ActiveRun,
     execution: AgentExecutionConfig,
@@ -926,7 +976,7 @@ export class AgentRuntime {
     }
 
     if (spec.source === 'computer') {
-      this.enforceComputerBudget(run, spec.name, toolPart.input)
+      this.enforceComputerGuard(run, spec.name, toolPart.input)
     }
     if (risk && risk.risk !== 'safe') {
       const parsed = parseComputerActInput(toolPart.input)
@@ -1014,7 +1064,8 @@ export class AgentRuntime {
         signal: run.controller.signal,
         toolCallId: toolPart.toolCallId,
         permissionMode: execution.permissionMode,
-        approved: decision === 'allow' || decision === 'allow-task'
+        approved: decision === 'allow' || decision === 'allow-task',
+        onQuestion: this.questionHandler(run, message, toolPart)
       })
       if (typeof result === 'string') {
         toolPart.output = result
@@ -1047,8 +1098,11 @@ export class AgentRuntime {
       return {
         agentProfileId: profile.id,
         agentName: profile.name,
-        systemPrompt: profile.systemPrompt,
-        workspacePath: profile.workspacePath,
+        systemPrompt:
+          profile.name === VIDEO_CREATOR_AGENT_NAME
+            ? `${profile.systemPrompt}\n\n${VIDEO_CREATOR_VOICE_GUIDANCE}`
+            : profile.systemPrompt,
+        workspacePath: session.workspacePath ?? profile.workspacePath,
         isRoot: false,
         isDelegated: session.kind === 'delegated',
         canDelegate: false,
@@ -1056,6 +1110,8 @@ export class AgentRuntime {
         allowedTools: profile.allowedTools,
         permissionMode: session.permissionMode,
         planMode: session.planMode,
+        videoProfile: session.videoProfile ?? profile.videoProfile ?? null,
+        trendlumeProfile: session.trendlumeProfile,
         model: this.providers.getModel(
           provider,
           session.model ?? profile.model
@@ -1079,6 +1135,8 @@ export class AgentRuntime {
       allowedTools: null,
       permissionMode: session.permissionMode,
       planMode: session.planMode,
+      videoProfile: null,
+      trendlumeProfile: null,
       model: this.providers.getModel(provider, session.model)
     }
   }
@@ -1097,7 +1155,7 @@ export class AgentRuntime {
       ),
       ...this.mcp.getToolSpecs(),
       ...this.plugins.getToolSpecs(),
-      ...this.browser.getTools(execution.workspacePath),
+      ...this.browser.getTools(execution.workspacePath, run.sessionId),
       ...this.web.getTools(),
       ...this.images.getTools(execution.workspacePath, execution.permissionMode),
       ...this.lsp.getTools(execution.workspacePath),
@@ -1107,7 +1165,8 @@ export class AgentRuntime {
       ),
       ...this.terminal.getTools(
         execution.workspacePath,
-        execution.permissionMode
+        execution.permissionMode,
+        run.sessionId
       ),
       ...this.git.getTools(
         execution.workspacePath,
@@ -1116,7 +1175,21 @@ export class AgentRuntime {
       ...getComputerTools(this.computer, run.sessionId)
     ]
     if (!run.isRoot) {
-      specs.push(...this.video.getTools(execution.workspacePath, run.sessionId))
+      specs.push(
+        ...this.video.getTools(
+          execution.workspacePath,
+          run.sessionId,
+          execution.videoProfile
+        )
+      )
+      specs.push(
+        ...this.trendlume.getTools(
+          execution.workspacePath,
+          run.sessionId,
+          () =>
+            this.db.getSession(run.sessionId)?.trendlumeProfile ?? null
+        )
+      )
     }
     const permissionFiltered =
       execution.allowedTools === null
@@ -1147,24 +1220,40 @@ export class AgentRuntime {
     execution: AgentExecutionConfig
   ): ToolSpec | null {
     const profiles = this.agentProfiles.list().filter((profile) => profile.enabled)
-    const hasCutAgent = profiles.some(
-      (profile) => profile.name.toLowerCase() === CUT_AGENT_NAME.toLowerCase()
+    const builtins = [
+      {
+        name: CUT_AGENT_NAME,
+        description: '内置视频剪辑 Agent，首次委派时自动创建'
+      },
+      {
+        name: VIDEO_CREATOR_AGENT_NAME,
+        description: '内置视频创作 Agent，首次委派时自动创建'
+      }
+    ].filter(
+      (builtin) =>
+        !profiles.some(
+          (profile) =>
+            profile.name.toLowerCase() === builtin.name.toLowerCase()
+        )
     )
     const names = [
       ...profiles.map((profile) => profile.name),
-      ...(hasCutAgent ? [] : [CUT_AGENT_NAME])
+      ...builtins.map((builtin) => builtin.name)
     ]
     if (names.length === 0) return null
     return {
       name: 'delegate_to_agent',
       accessKey: 'agent:delegate',
       displayName: '委派子 Agent',
-      description: `把边界独立的子任务委派给已启用的子 Agent。可用 Agent：${profiles
-        .map(
+      description: `把边界独立的子任务委派给已启用的子 Agent。可用 Agent：${[
+        ...profiles.map(
           (profile) =>
             `${profile.name}${profile.description ? `（${profile.description}）` : ''}`
+        ),
+        ...builtins.map(
+          (builtin) => `${builtin.name}（${builtin.description}）`
         )
-        .join('；')}${hasCutAgent ? '' : `；${CUT_AGENT_NAME}（内置视频剪辑 Agent，首次委派时自动创建）`}。委派任务必须自包含，子 Agent 看不到当前会话历史。`,
+      ].join('；')}。委派任务必须自包含，子 Agent 看不到当前会话历史。`,
       source: 'agent',
       risk: 'execute',
       approval: 'never',
@@ -1212,9 +1301,6 @@ export class AgentRuntime {
     if (!parent.isRoot || parent.parentRunId) {
       throw new Error('只有根 Agent 可以委派子 Agent')
     }
-    if (parent.delegationCount >= MAX_DELEGATIONS_PER_RUN) {
-      throw new Error(`单次任务最多委派 ${MAX_DELEGATIONS_PER_RUN} 次`)
-    }
     if (!context?.toolCallId) throw new Error('委派缺少工具调用标识')
     const object = inputRecord(input)
     const agentName = inputText(object, 'agentName', 80)
@@ -1223,10 +1309,10 @@ export class AgentRuntime {
       typeof object.expectedOutput === 'string'
         ? object.expectedOutput.trim().slice(0, 4_000)
         : ''
-    const profile =
-      agentName.toLowerCase() === CUT_AGENT_NAME.toLowerCase()
-        ? this.agentProfiles.ensureCutAgent(parentExecution?.workspacePath ?? null)
-        : this.agentProfiles.getEnabledByName(agentName)
+    const profile = this.resolveDelegationProfile(
+      agentName,
+      parentExecution?.workspacePath ?? null
+    )
     if (!profile.enabled) {
       throw new Error(`子 Agent“${profile.name}”已停用`)
     }
@@ -1270,7 +1356,10 @@ export class AgentRuntime {
     const brief = [
       '你收到一条来自 HuiAgent 根 Agent 的独立委派任务。',
       `## 任务目标\n${task}`,
-      expectedOutput ? `## 期望输出\n${expectedOutput}` : ''
+      expectedOutput ? `## 期望输出\n${expectedOutput}` : '',
+      profile.name.toLowerCase() === CUT_AGENT_NAME.toLowerCase()
+        ? this.inheritedAttachmentBrief(parent.sessionId)
+        : ''
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -1313,6 +1402,51 @@ export class AgentRuntime {
     }
   }
 
+  private resolveDelegationProfile(
+    agentName: string,
+    workspacePath: string | null
+  ): AgentProfile {
+    if (this.db.getAgentProfileByName(agentName)) {
+      return this.agentProfiles.getEnabledByName(agentName)
+    }
+    if (agentName.toLowerCase() === CUT_AGENT_NAME.toLowerCase()) {
+      return this.agentProfiles.ensureCutAgent(workspacePath)
+    }
+    if (agentName.toLowerCase() === VIDEO_CREATOR_AGENT_NAME.toLowerCase()) {
+      return this.agentProfiles.ensureVideoCreatorAgent()
+    }
+    throw new Error(`子 Agent“${agentName}”不存在`)
+  }
+
+  private inheritedAttachmentBrief(sessionId: string): string {
+    const messages = this.db.getMessages(sessionId)
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index]
+      if (!message || message.role !== 'user') continue
+      const attachments = message.parts
+        .filter(
+          (part): part is Extract<MessagePart, { type: 'attachment' }> =>
+            part.type === 'attachment'
+        )
+        .map((part) => part.attachment)
+        .filter(
+          (attachment) =>
+            attachment.kind === 'image' || attachment.kind === 'video'
+        )
+        .slice(0, 20)
+      if (attachments.length === 0) continue
+      return [
+        '## 用户在当前会话提供的附件',
+        ...attachments.map(
+          (attachment) =>
+            `- ${attachment.name}（${attachment.kind}，attachmentId=${attachment.id}）`
+        ),
+        '需要剪辑这些素材时，调用 cut_import_assets 并把这些 attachmentId 放入 attachmentIds，不要把内部绝对路径写入分镜。'
+      ].join('\n')
+    }
+    return ''
+  }
+
   private commandText(input: unknown): string {
     if (!input || typeof input !== 'object' || Array.isArray(input)) return ''
     const command = (input as Record<string, unknown>).command
@@ -1323,11 +1457,6 @@ export class AgentRuntime {
     let guard = this.runGuards.get(run.runId)
     if (!guard) {
       guard = {
-        startedAt: Date.now(),
-        actions: 0,
-        observes: 0,
-        zooms: 0,
-        computerUsed: false,
         lastFingerprint: '',
         repeated: 0
       }
@@ -1336,45 +1465,14 @@ export class AgentRuntime {
     return guard
   }
 
-  private enforceComputerBudget(
+  private enforceComputerGuard(
     run: ActiveRun,
     toolName: string,
     input: unknown
   ): void {
     const guard = this.computerGuard(run)
-    if (
-      (guard.computerUsed || toolName.startsWith('computer_')) &&
-      Date.now() - guard.startedAt > COMPUTER_RUN_TIMEOUT_MS
-    ) {
-      throw new Error(
-        '电脑任务已超过 10 分钟预算，已停止。请缩小任务范围后重新开始。'
-      )
-    }
-    guard.computerUsed = true
-
-    if (toolName === 'computer_observe') {
-      guard.zooms = 0
-      guard.observes += 1
-      if (guard.observes > COMPUTER_MAX_OBSERVES) {
-        throw new Error(
-          `电脑观察次数超过 ${COMPUTER_MAX_OBSERVES} 次预算，任务已停止。`
-        )
-      }
-      return
-    }
-    if (toolName === 'computer_zoom') {
-      guard.zooms += 1
-      if (guard.zooms > COMPUTER_MAX_ZOOMS) {
-        throw new Error(
-          `当前画面的电脑放大次数超过 ${COMPUTER_MAX_ZOOMS} 次预算，任务已停止。请重新观察画面后重试。`
-        )
-      }
-      return
-    }
     if (toolName !== 'computer_act') return
 
-    guard.zooms = 0
-    const parsed = parseComputerActInput(input)
     const window = this.computer.currentWindow(run.sessionId)
     const fingerprint = createHash('sha256')
       .update(JSON.stringify(input))
@@ -1394,12 +1492,6 @@ export class AgentRuntime {
         '检测到重复动作：动作、目标窗口和当前截图均未变化。请重新观察并换一种操作路径。'
       )
     }
-    if (guard.actions + parsed.actions.length > COMPUTER_MAX_ACTIONS) {
-      throw new Error(
-        `电脑动作总数超过 ${COMPUTER_MAX_ACTIONS} 个预算，任务已停止。`
-      )
-    }
-    guard.actions += parsed.actions.length
   }
 
   private usableComputerGrant(
@@ -1479,13 +1571,30 @@ export class AgentRuntime {
       const session = this.db.getSession(sessionId)
       if (!session) return
       const total = this.db.countMessages(sessionId)
-      if (!force && total - session.summaryCursor <= SUMMARY_TRIGGER_MESSAGES) {
+      const recent = this.db.getRecentMessagesAfter(
+        sessionId,
+        session.summaryCursor,
+        SUMMARY_TRIGGER_MESSAGES
+      )
+      const recentTokens = recent.reduce(
+        (sum, message) => sum + estimateMessageTokens(message),
+        0
+      )
+      const tokenTriggered = recentTokens > SUMMARY_TOKEN_TRIGGER
+      if (
+        !force &&
+        total - session.summaryCursor <= SUMMARY_TRIGGER_MESSAGES &&
+        !tokenTriggered
+      ) {
         return
       }
       if (force && total === 0) throw new Error('当前会话还没有可压缩的消息')
       const through = force
         ? total
-        : Math.max(session.summaryCursor, total - SUMMARY_KEEP_MESSAGES)
+        : Math.max(
+            session.summaryCursor,
+            total - (tokenTriggered ? 4 : SUMMARY_KEEP_MESSAGES)
+          )
       const older = this.db.getMessagesBetween(
         sessionId,
         session.summaryCursor,

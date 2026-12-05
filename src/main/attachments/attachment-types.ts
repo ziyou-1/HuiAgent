@@ -2,6 +2,20 @@ import { extname } from 'node:path'
 import type { AttachmentKind } from '@shared/contracts'
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp'])
+const VIDEO_EXTENSIONS = new Set([
+  '.mp4',
+  '.m4v',
+  '.mov',
+  '.webm',
+  '.mkv',
+  '.avi',
+  '.wmv',
+  '.flv',
+  '.mpeg',
+  '.mpg',
+  '.m2ts',
+  '.3gp'
+])
 const DOCUMENT_EXTENSIONS = new Set(['.pdf', '.docx', '.xlsx', '.pptx'])
 const TEXT_EXTENSIONS = new Set([
   '.txt',
@@ -53,6 +67,7 @@ const TEXT_EXTENSIONS = new Set([
 export function classifyAttachment(name: string): AttachmentKind | null {
   const extension = extname(name).toLowerCase()
   if (IMAGE_EXTENSIONS.has(extension)) return 'image'
+  if (VIDEO_EXTENSIONS.has(extension)) return 'video'
   if (DOCUMENT_EXTENSIONS.has(extension)) return 'document'
   if (TEXT_EXTENSIONS.has(extension) || !extension) return 'text'
   return null
@@ -67,6 +82,18 @@ export function attachmentMimeType(
     if (extension === '.jpg' || extension === '.jpeg') return 'image/jpeg'
     if (extension === '.webp') return 'image/webp'
     return 'image/png'
+  }
+  if (kind === 'video') {
+    if (extension === '.mov') return 'video/quicktime'
+    if (extension === '.webm') return 'video/webm'
+    if (extension === '.mkv') return 'video/x-matroska'
+    if (extension === '.avi') return 'video/x-msvideo'
+    if (extension === '.wmv') return 'video/x-ms-wmv'
+    if (extension === '.flv') return 'video/x-flv'
+    if (extension === '.mpeg' || extension === '.mpg') return 'video/mpeg'
+    if (extension === '.m2ts') return 'video/mp2t'
+    if (extension === '.3gp') return 'video/3gpp'
+    return 'video/mp4'
   }
   if (extension === '.pdf') return 'application/pdf'
   if (extension === '.docx') {

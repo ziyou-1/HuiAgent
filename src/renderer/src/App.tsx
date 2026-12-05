@@ -8,15 +8,21 @@ import type {
   ChatMessage,
   ComputerStatus,
   ComputerTarget,
+  CutOutputProfileSettings,
   MessagePart,
   PermissionMode,
   ProviderProfile,
   Session,
+  TrendlumeGenerationProfile,
   ToolPart
 } from '@shared/contracts'
 import { ChatView } from './components/ChatView'
 import { ComputerView } from './components/ComputerView'
 import { Sidebar } from './components/Sidebar'
+import {
+  isActiveTrendlumeTask,
+  TrendlumePreviewPanel
+} from './components/TrendlumePreviewPanel'
 import {
   SettingsDialog,
   type SettingsTab
@@ -166,17 +172,32 @@ export default function App(): React.JSX.Element {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('providers')
   const [toast, setToast] = useState<Toast | null>(null)
   const [view, setView] = useState<'chat' | 'computer'>('chat')
+  const [trendlumePreviewOpen, setTrendlumePreviewOpen] = useState(false)
+  const [trendlumeRefreshKey, setTrendlumeRefreshKey] = useState(0)
   const [computerStatus, setComputerStatus] = useState<ComputerStatus | null>(null)
   const [computerGrant, setComputerGrant] = useState<ComputerGrantView | null>(null)
+  const [branching, setBranching] = useState(false)
   const currentIdRef = useRef<string | null>(null)
   const bootStarted = useRef(false)
   const agentSelectionBusyRef = useRef(false)
+  const endedRunIdsRef = useRef(new Set<string>())
+  const branchBusyRef = useRef(false)
 
   const currentSession = useMemo(
     () => sessions.find((session) => session.id === currentId) ?? null,
     [sessions, currentId]
   )
   const activeRunId = currentId ? (activeRuns[currentId] ?? null) : null
+  const currentAgent = useMemo(
+    () =>
+      currentSession?.agentProfileId
+        ? (agentProfiles.find(
+            (agent) => agent.id === currentSession.agentProfileId
+          ) ?? null)
+        : null,
+    [agentProfiles, currentSession?.agentProfileId]
+  )
+  const isVideoCreatorAgent = currentAgent?.name === 'VideoCreatorAgent'
   const runningSessionIds = useMemo(
     () => new Set(Object.keys(activeRuns)),
     [activeRuns]
@@ -185,6 +206,10 @@ export default function App(): React.JSX.Element {
   const showToast = useCallback((type: Toast['type'], text: string) => {
     setToast({ type, text })
   }, [])
+
+  useEffect(() => {
+    setTrendlumePreviewOpen(false)
+  }, [currentId, isVideoCreatorAgent])
 
   useEffect(() => {
     if (!toast) return
@@ -248,6 +273,10 @@ export default function App(): React.JSX.Element {
         const loaded = await window.hui.sessions.messages(id)
         setMessages(loaded)
         loadDelegations(loaded)
+      const updated = await window.hui.sessions.setUnread(id, false)
+      setSessions((current) =>
+        current.map((session) => (session.id === id ? updated : session))
+      )
       } catch (error) {
         showToast('error', errorMessage(error))
       }
@@ -285,7 +314,7 @@ export default function App(): React.JSX.Element {
           .catch(() => {
             // Magpie may be stopped; the imported provider remains usable.
           })
-        let first = data.sessions[0]
+        let first = data.sessions.find((session) => !session.archivedAt)
         if (!first) {
           first = await window.hui.sessions.create(null)
           setSessions([first])
@@ -302,6 +331,7 @@ export default function App(): React.JSX.Element {
       if (event.runId === event.rootRunId) {
         setSessions((previous) => applySessionRunEvent(previous, event))
         if (event.type === 'run-start') {
+          endedRunIdsRef.current.delete(event.runId)
           setActiveRuns((previous) => ({
             ...previous,
             [event.rootSessionId]: event.runId
@@ -311,6 +341,7 @@ export default function App(): React.JSX.Element {
           event.type === 'run-cancelled' ||
           event.type === 'run-error'
         ) {
+          endedRunIdsRef.current.add(event.runId)
           setActiveRuns((previous) => {
             if (previous[event.rootSessionId] !== event.runId) return previous
             const next = { ...previous }
@@ -481,6 +512,38 @@ export default function App(): React.JSX.Element {
   const refreshAgentProfiles = useCallback(async (): Promise<void> => {
     setAgentProfiles(await window.hui.agents.list())
   }, [])
+
+  const saveSessionVideoProfile = useCallback(
+    async (
+      sessionId: string,
+      videoProfile: CutOutputProfileSettings
+    ): Promise<void> => {
+      const saved = await window.hui.sessions.setVideoProfile(
+        sessionId,
+        videoProfile
+      )
+      setSessions((current) =>
+        current.map((item) => (item.id === saved.id ? saved : item))
+      )
+    },
+    []
+  )
+
+  const saveSessionTrendlumeProfile = useCallback(
+    async (
+      sessionId: string,
+      profile: TrendlumeGenerationProfile
+    ): Promise<void> => {
+      const saved = await window.hui.sessions.setTrendlumeProfile(
+        sessionId,
+        profile
+      )
+      setSessions((current) =>
+        current.map((item) => (item.id === saved.id ? saved : item))
+      )
+    },
+    []
+  )
 
   const syncMagpieModels = useCallback(async (): Promise<void> => {
     setSyncingModels(true)
@@ -742,7 +805,8 @@ export default function App(): React.JSX.Element {
         return
       }
       const first = sessions.find(
-        (session) => session.agentProfileId === agentProfileId
+        (session) =>
+          session.agentProfileId === agentProfileId && !session.archivedAt
       )
       if (first) {
         await selectSession(first.id, agentProfileId)
@@ -771,7 +835,6 @@ export default function App(): React.JSX.Element {
   )
 
   const createSessionInNewFolder = useCallback(async (): Promise<void> => {
-    if (selectedAgentId) return
     try {
       const path = await window.hui.workspace.choose()
       if (!path) return
@@ -789,7 +852,8 @@ export default function App(): React.JSX.Element {
         setSessions(remaining)
         if (currentIdRef.current === id) {
           const next = remaining.find(
-            (session) => session.agentProfileId === selectedAgentId
+            (session) =>
+              session.agentProfileId === selectedAgentId && !session.archivedAt
           )
           if (next) await selectSession(next.id, next.agentProfileId)
           else {
@@ -804,6 +868,135 @@ export default function App(): React.JSX.Element {
       }
     },
     [selectSession, selectedAgentId, sessions, showToast]
+  )
+
+  const renameSession = useCallback(
+    async (id: string, title: string): Promise<boolean> => {
+      try {
+        const updated = await window.hui.sessions.rename(id, title)
+        setSessions((current) =>
+          current.map((session) => (session.id === id ? updated : session))
+        )
+        return true
+      } catch (error) {
+        showToast('error', errorMessage(error))
+        return false
+      }
+    },
+    [showToast]
+  )
+
+  const toggleSessionPinned = useCallback(
+    async (session: Session): Promise<void> => {
+      try {
+        const updated = await window.hui.sessions.setPinned(
+          session.id,
+          !session.pinnedAt
+        )
+        setSessions((current) =>
+          current.map((item) => (item.id === updated.id ? updated : item))
+        )
+      } catch (error) {
+        showToast('error', errorMessage(error))
+      }
+    },
+    [showToast]
+  )
+
+  const toggleSessionUnread = useCallback(
+    async (session: Session): Promise<void> => {
+      try {
+        const updated = await window.hui.sessions.setUnread(
+          session.id,
+          !session.unread
+        )
+        setSessions((current) =>
+          current.map((item) => (item.id === updated.id ? updated : item))
+        )
+      } catch (error) {
+        showToast('error', errorMessage(error))
+      }
+    },
+    [showToast]
+  )
+
+  const archiveSession = useCallback(
+    async (id: string): Promise<void> => {
+      if (runningSessionIds.has(id)) {
+        showToast('error', '当前会话正在运行，请先停止任务再归档')
+        return
+      }
+      try {
+        const archived = await window.hui.sessions.setArchived(id, true)
+        const nextSessions = sessions.map((session) =>
+          session.id === id ? archived : session
+        )
+        setSessions(nextSessions)
+        if (currentIdRef.current === id) {
+          const next = nextSessions.find(
+            (session) =>
+              session.agentProfileId === selectedAgentId && !session.archivedAt
+          )
+          if (next) await selectSession(next.id, next.agentProfileId)
+          else {
+            currentIdRef.current = null
+            setCurrentId(null)
+            setMessages([])
+            setDelegations({})
+          }
+        }
+        showToast('info', '会话已归档，可在“设置 → 归档”中恢复')
+      } catch (error) {
+        showToast('error', errorMessage(error))
+      }
+    },
+    [runningSessionIds, selectSession, selectedAgentId, sessions, showToast]
+  )
+
+  const restoreSession = useCallback(
+    async (id: string): Promise<void> => {
+      try {
+        const restored = await window.hui.sessions.setArchived(id, false)
+        setSessions((current) =>
+          current.map((session) => (session.id === id ? restored : session))
+        )
+        showToast('info', '会话已恢复到侧栏')
+      } catch (error) {
+        showToast('error', errorMessage(error))
+      }
+    },
+    [showToast]
+  )
+
+  const branchSession = useCallback(
+    async (
+      sourceId: string,
+      throughMessageId: string | null = null
+    ): Promise<void> => {
+      if (branchBusyRef.current) return
+      branchBusyRef.current = true
+      setBranching(true)
+      try {
+        const branched = await window.hui.sessions.branch(
+          sourceId,
+          throughMessageId
+        )
+        setSessions((current) => [branched, ...current])
+        await selectSession(branched.id, branched.agentProfileId)
+        showToast(
+          'info',
+          throughMessageId
+            ? '已从所选回复创建新对话分支'
+            : '已创建新对话分支'
+        )
+      } catch (error) {
+        showToast('error', errorMessage(error))
+      } finally {
+        branchBusyRef.current = false
+        setBranching(false)
+      }
+    },
+    [selectSession, showToast]
   )
 
   const promoteDelegation = useCallback(
@@ -838,10 +1031,13 @@ export default function App(): React.JSX.Element {
           text,
           attachmentIds
         })
-        setActiveRuns((previous) => ({
-          ...previous,
-          [sessionId]: result.runId
-        }))
+        setActiveRuns((previous) => {
+          if (endedRunIdsRef.current.has(result.runId)) return previous
+          return {
+            ...previous,
+            [sessionId]: result.runId
+          }
+        })
         return true
       } catch (error) {
         showToast('error', errorMessage(error))
@@ -863,6 +1059,25 @@ export default function App(): React.JSX.Element {
           runId,
           toolCallId: part.toolCallId,
           decision
+        })
+      } catch (error) {
+        showToast('error', errorMessage(error))
+      }
+    },
+    [showToast]
+  )
+
+  const answerQuestion = useCallback(
+    async (
+      part: ToolPart,
+      answer: string,
+      runId: string
+    ): Promise<void> => {
+      try {
+        await window.hui.chat.answerQuestion({
+          runId,
+          toolCallId: part.toolCallId,
+          answer
         })
       } catch (error) {
         showToast('error', errorMessage(error))
@@ -935,15 +1150,40 @@ export default function App(): React.JSX.Element {
       'capabilities',
       'providers',
       'workspace',
+      'archive',
       'memory',
       'mcp',
       'plugins',
       'skills',
       'agent',
+      'video',
       'about'
     ]
     setSettingsTab(allowed.includes(tab as SettingsTab) ? (tab as SettingsTab) : 'providers')
     setSettingsOpen(true)
+  }, [])
+
+  const toggleTrendlumePreview = useCallback((): void => {
+    if (trendlumePreviewOpen) {
+      setTrendlumePreviewOpen(false)
+      return
+    }
+    if (!currentId) return
+    void window.hui.trendlume
+      .listSessionTasks(currentId)
+      .then((tasks) => {
+        if (!tasks.some(isActiveTrendlumeTask)) {
+          showToast('info', '当前会话没有进行中的视频任务')
+          return
+        }
+        setTrendlumeRefreshKey((key) => key + 1)
+        setTrendlumePreviewOpen(true)
+      })
+      .catch((caught) => showToast('error', errorMessage(caught)))
+  }, [currentId, showToast, trendlumePreviewOpen])
+
+  const closeTrendlumePreview = useCallback((): void => {
+    setTrendlumePreviewOpen(false)
   }, [])
 
   if (!boot || !settings) return <BootScreen error={bootError} />
@@ -951,12 +1191,18 @@ export default function App(): React.JSX.Element {
   const selectedAgent =
     agentProfiles.find((agent) => agent.id === selectedAgentId) ?? null
   const visibleSessions = sessions.filter(
-    (session) => session.agentProfileId === selectedAgentId
+    (session) =>
+      session.agentProfileId === selectedAgentId && !session.archivedAt
   )
   const canCreateSession = selectedAgentId === null || Boolean(selectedAgent?.enabled)
+  const auxPanelOpen =
+    view === 'chat' &&
+    trendlumePreviewOpen &&
+    isVideoCreatorAgent &&
+    Boolean(currentId)
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${auxPanelOpen ? 'has-aux-panel' : ''}`}>
       <Sidebar
         sessions={visibleSessions}
         agentProfiles={agentProfiles}
@@ -965,7 +1211,9 @@ export default function App(): React.JSX.Element {
         currentId={currentId}
         runningSessionIds={runningSessionIds}
         canCreate={canCreateSession}
-        canCreateFolder={selectedAgentId === null}
+        canCreateFolder={
+          selectedAgentId === null || Boolean(selectedAgent?.enabled)
+        }
         computerActive={view === 'computer'}
         onSelectAgent={selectAgent}
         onSelect={(id) => {
@@ -978,6 +1226,11 @@ export default function App(): React.JSX.Element {
         onComputer={() => setView('computer')}
         onSettings={() => openSettings()}
         onDelete={(id) => void deleteSession(id)}
+        onRename={renameSession}
+        onTogglePinned={(session) => void toggleSessionPinned(session)}
+        onToggleUnread={(session) => void toggleSessionUnread(session)}
+        onArchive={(id) => void archiveSession(id)}
+        onBranch={(id) => void branchSession(id)}
       />
       {view === 'computer' ? (
         <ComputerView
@@ -988,46 +1241,73 @@ export default function App(): React.JSX.Element {
           onToast={showToast}
         />
       ) : (
-        <ChatView
-          session={currentSession}
-          messages={messages}
-          providers={providers}
-          agentProfiles={agentProfiles}
-          selectedAgentId={selectedAgentId}
-          delegations={delegations}
-          workspacePath={currentSession?.workspacePath ?? settings.workspacePath}
-          activeRunId={activeRunId}
-          syncingModels={syncingModels}
-          ready
-          onOpenSettings={openSettings}
-          onSend={sendMessage}
-          onModelChange={(model) => void changeSessionModel(model)}
-          onPermissionChange={(mode) =>
-            void changeSessionPermission(mode)
-          }
-          onGoalChange={(goal) => changeSessionGoal(goal)}
-          onPlanModeChange={(enabled) =>
-            void changeSessionPlanMode(enabled)
-          }
-          onCompact={() => compactSession()}
-          onExport={() => exportSession()}
-          onFeedback={(text) => saveFeedback(text)}
-          onRunTool={runSessionTool}
-          onOpenLogs={openLogs}
-          onToast={showToast}
-          onSyncModels={() => void syncMagpieModels()}
-          onComputerTargetChange={(target) => void changeComputerTarget(target)}
-          computerGrant={computerGrant}
-          onRevokeComputerGrant={() => void revokeComputerGrant()}
-          onStop={() => {
-            if (activeRunId) void window.hui.chat.stop(activeRunId)
-          }}
-          onApprove={(part, decision, runId) =>
-            void approveTool(part, decision, runId)
-          }
-          onPromote={(childSessionId) => void promoteDelegation(childSessionId)}
-          onStopRun={(runId) => void window.hui.chat.stop(runId)}
-        />
+        <>
+          <ChatView
+            session={currentSession}
+            messages={messages}
+            providers={providers}
+            agentProfiles={agentProfiles}
+            selectedAgentId={selectedAgentId}
+            delegations={delegations}
+            workspacePath={
+              currentSession?.workspacePath ??
+              selectedAgent?.workspacePath ??
+              settings.workspacePath
+            }
+            activeRunId={activeRunId}
+            branching={branching}
+            syncingModels={syncingModels}
+            ready
+            trendlumePreviewOpen={trendlumePreviewOpen}
+            trendlumePreviewAvailable={isVideoCreatorAgent}
+            onToggleTrendlumePreview={toggleTrendlumePreview}
+            onOpenSettings={openSettings}
+            onSend={sendMessage}
+            onModelChange={(model) => void changeSessionModel(model)}
+            onPermissionChange={(mode) =>
+              void changeSessionPermission(mode)
+            }
+            onGoalChange={(goal) => changeSessionGoal(goal)}
+            onPlanModeChange={(enabled) =>
+              void changeSessionPlanMode(enabled)
+            }
+            onCompact={() => compactSession()}
+            onExport={() => exportSession()}
+            onFeedback={(text) => saveFeedback(text)}
+            onSaveVideoProfile={saveSessionVideoProfile}
+            onSaveTrendlumeProfile={saveSessionTrendlumeProfile}
+            onRunTool={runSessionTool}
+            onOpenLogs={openLogs}
+            onToast={showToast}
+            onSyncModels={() => void syncMagpieModels()}
+            onComputerTargetChange={(target) => void changeComputerTarget(target)}
+            computerGrant={computerGrant}
+            onRevokeComputerGrant={() => void revokeComputerGrant()}
+            onStop={() => {
+              if (activeRunId) void window.hui.chat.stop(activeRunId)
+            }}
+            onApprove={(part, decision, runId) =>
+              void approveTool(part, decision, runId)
+            }
+            onAnswerQuestion={answerQuestion}
+            onBranch={(messageId) => {
+              const sessionId = currentIdRef.current
+              if (sessionId) void branchSession(sessionId, messageId)
+            }}
+            onPromote={(childSessionId) => void promoteDelegation(childSessionId)}
+            onStopRun={(runId) => void window.hui.chat.stop(runId)}
+          />
+          {auxPanelOpen && (
+            <TrendlumePreviewPanel
+              sessionId={currentId!}
+              refreshKey={trendlumeRefreshKey}
+              onReload={() =>
+                setTrendlumeRefreshKey((current) => current + 1)
+              }
+              onClose={closeTrendlumePreview}
+            />
+          )}
+        </>
       )}
       <SettingsDialog
         open={settingsOpen}
@@ -1036,10 +1316,13 @@ export default function App(): React.JSX.Element {
         providers={providers}
         agentProfiles={agentProfiles}
         settings={settings}
+        sessions={sessions}
         onClose={() => setSettingsOpen(false)}
         onProvidersChanged={refreshProviders}
         onAgentsChanged={refreshAgentProfiles}
         onSettingsChanged={updateSettings}
+        onRestoreSession={(id) => void restoreSession(id)}
+        onDeleteSession={(id) => void deleteSession(id)}
       />
       {toast && (
         <div className={`toast ${toast.type}`}>

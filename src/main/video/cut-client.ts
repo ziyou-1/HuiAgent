@@ -9,7 +9,8 @@ import type {
   CutHealth,
   CutJob,
   CutPlan,
-  CutPlanExecution
+  CutPlanExecution,
+  CutSpeechCatalog
 } from './cut-types'
 import type { VideoServiceManager } from './video-service-manager'
 
@@ -110,6 +111,65 @@ export class CutClient {
     query.set('page', String(input.page ?? 1))
     query.set('pageSize', String(input.pageSize ?? 30))
     return this.request(`/api/v1/library/assets?${query.toString()}`)
+  }
+
+  async listVoices(): Promise<CutSpeechCatalog> {
+    return this.request('/api/v1/cut/voices', {}, 20_000)
+  }
+
+  async downloadAssetSheet(
+    storageKey: string,
+    frames: number,
+    destination: string
+  ): Promise<{
+    path: string
+    name: string
+    durationMs: number | null
+    width: number | null
+    height: number | null
+  }> {
+    const baseUrl = await this.ensureBaseUrl()
+    const token = this.manager.getBridgeToken()
+    this.manager.touch()
+    const query = new URLSearchParams({
+      key: storageKey,
+      frames: String(frames)
+    })
+    let response: Response
+    try {
+      response = await fetch(
+        `${baseUrl}/api/v1/cut/assets/sheet?${query.toString()}`,
+        {
+          headers: { authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(60_000)
+        }
+      )
+    } catch (error) {
+      throw new VideoServiceUnavailableError(
+        `无法连接视频服务：${error instanceof Error ? error.message : String(error)}`
+      )
+    }
+    if (!response.ok || !response.body) {
+      await this.parseResponse(response)
+      throw new VideoServiceUnavailableError('素材联系表下载失败')
+    }
+    await mkdir(dirname(destination), { recursive: true })
+    await pipeline(
+      Readable.fromWeb(response.body as import('node:stream/web').ReadableStream),
+      createWriteStream(destination)
+    )
+    const numberHeader = (name: string): number | null => {
+      const value = Number(response.headers.get(name))
+      return Number.isFinite(value) ? value : null
+    }
+    const encodedName = response.headers.get('x-cut-asset-name')
+    return {
+      path: destination,
+      name: encodedName ? decodeURIComponent(encodedName) : storageKey.split('/').at(-1) ?? storageKey,
+      durationMs: numberHeader('x-cut-duration-ms'),
+      width: numberHeader('x-cut-width'),
+      height: numberHeader('x-cut-height')
+    }
   }
 
   async uploadAsset(filePath: string, name: string): Promise<CutAsset> {
@@ -234,13 +294,16 @@ export class CutClient {
     }
     if (response.ok) return body as T
     const record = body as {
-      error?: { message?: string }
+      error?: { message?: string; details?: unknown }
       message?: string
+      details?: unknown
     }
-    const message =
+    const baseMessage =
       record.error?.message ??
       record.message ??
       `视频服务请求失败（HTTP ${response.status}）`
+    const details = this.describeDetails(record.error?.details ?? record.details)
+    const message = details ? `${baseMessage}：${details}` : baseMessage
     if (
       response.status === 401 ||
       response.status === 403 ||
@@ -251,5 +314,33 @@ export class CutClient {
       throw new VideoServiceUnavailableError(message)
     }
     throw new Error(message)
+  }
+
+  private describeDetails(details: unknown): string {
+    if (!details) return ''
+    if (Array.isArray(details)) {
+      const items = details
+        .map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            return String(item)
+          }
+          const record = item as Record<string, unknown>
+          const field =
+            typeof record.field === 'string' ? record.field : ''
+          const message =
+            typeof record.message === 'string' ? record.message : ''
+          return [field, message].filter(Boolean).join('：')
+        })
+        .filter(Boolean)
+      if (items.length > 0) return items.slice(0, 8).join('；')
+    }
+    if (typeof details === 'object') {
+      try {
+        return JSON.stringify(details).slice(0, 1_500)
+      } catch {
+        return ''
+      }
+    }
+    return String(details).slice(0, 1_500)
   }
 }

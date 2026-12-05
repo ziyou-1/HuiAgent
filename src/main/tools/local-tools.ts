@@ -14,6 +14,8 @@ import {
   MAX_COMMAND_OUTPUT,
   MAX_FILE_BYTES
 } from '@shared/defaults'
+import { abortError, terminateProcessTree } from '../runtime/process'
+import { applyPatch, parsePatch, patchFilePaths } from './apply-patch'
 
 function inputObject(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -65,11 +67,19 @@ async function listTree(
   }
 }
 
-async function runCommand(workspacePath: string, command: string): Promise<string> {
+async function runCommand(
+  workspacePath: string,
+  command: string,
+  signal?: AbortSignal
+): Promise<string> {
   const script = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n${command}`
   const encoded = Buffer.from(script, 'utf16le').toString('base64')
 
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError())
+      return
+    }
     const child = spawn(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
@@ -83,6 +93,7 @@ async function runCommand(workspacePath: string, command: string): Promise<strin
     let stderr = ''
     let settled = false
     let timedOut = false
+    let abortListener: (() => void) | null = null
 
     const append = (current: string, chunk: Buffer): string => {
       const next = current + chunk.toString('utf8')
@@ -98,27 +109,33 @@ async function runCommand(workspacePath: string, command: string): Promise<strin
 
     const timer = setTimeout(() => {
       timedOut = true
-      if (child.pid) {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-          windowsHide: true,
-          stdio: 'ignore'
-        })
-      } else {
-        child.kill()
-      }
+      terminateProcessTree(child)
     }, COMMAND_TIMEOUT_MS)
+
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      if (abortListener && signal) signal.removeEventListener('abort', abortListener)
+    }
+    abortListener = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      terminateProcessTree(child)
+      reject(abortError())
+    }
+    signal?.addEventListener('abort', abortListener, { once: true })
 
     child.on('error', (error) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       reject(error)
     })
 
     child.on('close', (code) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       resolve(
         JSON.stringify(
           {
@@ -135,20 +152,210 @@ async function runCommand(workspacePath: string, command: string): Promise<strin
   })
 }
 
+function todoTool(): ToolSpec {
+  return {
+    name: 'todo_write',
+    displayName: '更新任务待办',
+    description:
+      '维护当前任务的结构化待办清单。多步骤、跨文件或需要长时间执行的任务应先建立清单，并在每一步完成后更新状态。最多一个事项处于 in_progress；这不是向用户提问的工具。',
+    source: 'local',
+    risk: 'read',
+    approval: 'never',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        todos: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          items: {
+            type: 'object',
+            properties: {
+              content: {
+                type: 'string',
+                description: '简洁、可验证的任务描述'
+              },
+              status: {
+                type: 'string',
+                enum: ['pending', 'in_progress', 'completed']
+              }
+            },
+            required: ['content', 'status'],
+            additionalProperties: false
+          }
+        }
+      },
+      required: ['todos'],
+      additionalProperties: false
+    },
+    describeInput(input) {
+      const args = inputObject(input)
+      const todos = Array.isArray(args.todos) ? args.todos : []
+      const completed = todos.filter(
+        (item) =>
+          item &&
+          typeof item === 'object' &&
+          (item as Record<string, unknown>).status === 'completed'
+      ).length
+      return `更新待办：${completed}/${todos.length} 完成`
+    },
+    async execute(input) {
+      const args = inputObject(input)
+      if (!Array.isArray(args.todos) || args.todos.length === 0) {
+        throw new Error('todos 必须是非空数组')
+      }
+      if (args.todos.length > 50) throw new Error('待办事项不能超过 50 条')
+      const todos = args.todos.map((item, index) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          throw new Error(`第 ${index + 1} 条待办必须是对象`)
+        }
+        const value = item as Record<string, unknown>
+        const content =
+          typeof value.content === 'string' ? value.content.trim() : ''
+        if (!content) throw new Error(`第 ${index + 1} 条待办缺少内容`)
+        if (content.length > 500) {
+          throw new Error(`第 ${index + 1} 条待办超过 500 字符`)
+        }
+        const status = value.status
+        if (
+          status !== 'pending' &&
+          status !== 'in_progress' &&
+          status !== 'completed'
+        ) {
+          throw new Error(`第 ${index + 1} 条待办状态无效`)
+        }
+        return { content, status }
+      })
+      if (
+        todos.filter((item) => item.status === 'in_progress').length > 1
+      ) {
+        throw new Error('最多只能有一个待办处于 in_progress')
+      }
+      const completed = todos.filter(
+        (item) => item.status === 'completed'
+      ).length
+      const lines = todos.map((item) => {
+        const mark =
+          item.status === 'completed'
+            ? '[x]'
+            : item.status === 'in_progress'
+              ? '[~]'
+              : '[ ]'
+        return `${mark} ${item.content}`
+      })
+      return `待办事项（${completed}/${todos.length} 完成）\n${lines.join('\n')}`
+    }
+  }
+}
+
+function questionTool(): ToolSpec {
+  return {
+    name: 'ask_user_question',
+    displayName: '询问用户',
+    description:
+      '暂停当前任务，向用户提出一个结构化的澄清或决策问题，并等待回答后继续。只在信息缺失、存在互斥方案或需要用户确认时使用；不要用它询问审批，也不要一次提出多个问题。',
+    source: 'local',
+    risk: 'read',
+    approval: 'never',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: {
+          type: 'string',
+          description: '需要用户回答的单个问题'
+        },
+        header: {
+          type: 'string',
+          description: '可选短标题，最多 20 字符'
+        },
+        options: {
+          type: 'array',
+          maxItems: 3,
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string', description: '选项文本' },
+              description: {
+                type: 'string',
+                description: '选项影响和取舍说明'
+              }
+            },
+            required: ['label'],
+            additionalProperties: false
+          }
+        },
+        allowOther: {
+          type: 'boolean',
+          description: '是否允许自由输入，默认 true'
+        }
+      },
+      required: ['question'],
+      additionalProperties: false
+    },
+    describeInput(input) {
+      const args = inputObject(input)
+      const question = textInput(args, 'question').replace(/\s+/g, ' ')
+      return `询问用户：${question.slice(0, 120)}`
+    },
+    async execute(input, context) {
+      const args = inputObject(input)
+      const question = textInput(args, 'question').trim()
+      if (!question) throw new Error('缺少问题内容')
+      if (question.length > 2_000) throw new Error('问题不能超过 2000 字符')
+      const header = textInput(args, 'header').trim()
+      if (header.length > 20) throw new Error('问题标题不能超过 20 字符')
+      const rawOptions = Array.isArray(args.options) ? args.options : []
+      if (rawOptions.length > 3) throw new Error('最多提供 3 个选项')
+      const options = rawOptions.map((item, index) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          throw new Error(`第 ${index + 1} 个选项必须是对象`)
+        }
+        const value = item as Record<string, unknown>
+        const label =
+          typeof value.label === 'string' ? value.label.trim() : ''
+        if (!label) throw new Error(`第 ${index + 1} 个选项缺少文本`)
+        if (label.length > 80) {
+          throw new Error(`第 ${index + 1} 个选项超过 80 字符`)
+        }
+        const description =
+          typeof value.description === 'string'
+            ? value.description.trim().slice(0, 300)
+            : undefined
+        return { label, description }
+      })
+      const allowOther = options.length === 0 || args.allowOther !== false
+      if (!context?.onQuestion) {
+        throw new Error('当前环境不支持向用户提问')
+      }
+      const answer = await context.onQuestion({
+        question,
+        header: header || undefined,
+        options: options.length > 0 ? options : undefined,
+        allowOther
+      })
+      if (answer === null) {
+        throw new Error('用户未在有效时间内回答')
+      }
+      return `用户回答：${answer}`
+    }
+  }
+}
+
 export function getLocalTools(
   workspacePath: string | null,
   permissionMode: PermissionMode = 'ask'
 ): ToolSpec[] {
   const fullAccess = permissionMode === 'full'
-  if (!workspacePath && !fullAccess) return []
+  if (!workspacePath && !fullAccess) return [todoTool(), questionTool()]
 
   const resolvePath = async (
     input: Record<string, unknown>,
     key: string,
     forWrite: boolean,
-    context?: { approved?: boolean; permissionMode?: PermissionMode }
+    context?: { approved?: boolean; permissionMode?: PermissionMode },
+    explicitPath?: string
   ) =>
-    resolveToolPath(workspacePath, textInput(input, key, '.'), {
+    resolveToolPath(workspacePath, explicitPath ?? textInput(input, key, '.'), {
       fullAccess,
       allowExternal:
         fullAccess ||
@@ -169,6 +376,8 @@ export function getLocalTools(
     )
 
   return [
+    todoTool(),
+    questionTool(),
     {
       name: 'list_directory',
       displayName: '浏览工作区目录',
@@ -270,6 +479,69 @@ export function getLocalTools(
       }
     },
     {
+      name: 'apply_patch',
+      displayName: '应用代码补丁',
+      description:
+        '用受控的 Begin/Update/Delete Patch 格式修改工作区文件。支持新增、更新、删除和移动文件；补丁上下文必须与当前文件完全匹配，避免整文件覆盖。格式示例：\n*** Begin Patch\n*** Update File: src/app.ts\n@@ function main()\n-  old\n+  new\n*** Add File: src/new.ts\n+export {}\n*** End Patch',
+      source: 'local',
+      risk: 'write',
+      approval: 'dynamic',
+      requiresApproval: async (input) => {
+        const args = inputObject(input)
+        const patch = textInput(args, 'patch')
+        if (!patch) return false
+        let paths: string[]
+        try {
+          paths = patchFilePaths(patch)
+        } catch {
+          return false
+        }
+        for (const path of paths) {
+          if (await isExternalToolPath(workspacePath, path, true)) return true
+        }
+        return false
+      },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          patch: {
+            type: 'string',
+            description:
+              '以 *** Begin Patch 开头、*** End Patch 结尾的补丁文本'
+          }
+        },
+        required: ['patch'],
+        additionalProperties: false
+      },
+      describeInput(input) {
+        const args = inputObject(input)
+        try {
+          const patches = parsePatch(textInput(args, 'patch'))
+          const paths = patches.map((item) => item.path)
+          return `应用补丁：${paths.slice(0, 4).join('、')}${
+            paths.length > 4 ? ` 等 ${paths.length} 个文件` : ''
+          }`
+        } catch {
+          return '应用代码补丁'
+        }
+      },
+      async execute(input, context) {
+        const args = inputObject(input)
+        const patch = textInput(args, 'patch')
+        if (!patch) throw new Error('缺少 patch')
+        return applyPatch(patch, async (path, forWrite) => {
+          const resolved = await resolvePath(
+            args,
+            'patch',
+            forWrite,
+            context,
+            path
+          )
+          return resolved.target
+        })
+      }
+    },
+    {
       name: 'run_command',
       displayName: '执行 PowerShell 命令',
       description:
@@ -301,7 +573,7 @@ export function getLocalTools(
         } catch {
           throw new Error('工作区不可访问')
         }
-        return runCommand(target, command)
+        return runCommand(target, command, context?.signal)
       }
     }
   ]

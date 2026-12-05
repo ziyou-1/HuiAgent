@@ -326,8 +326,52 @@ describe('computer tools', () => {
       expect(
         manager.actionSummary({ actions: [{ type: 'focus', title: '微信' }] })
       ).toContain('聚焦 微信')
+      manager.setSessionActiveGuard((id) => id === session.id)
+      await expect(manager.setTarget(session.id, 'agent', '')).rejects.toThrow(
+        /正在运行/
+      )
+      manager.setSessionActiveGuard(() => false)
       await expect(manager.setTarget(session.id, 'host', '')).rejects.toThrow(/明确确认/)
       expect(db.getSession(session.id)?.computerTarget).toBe('agent')
+    } finally {
+      db.close()
+    }
+  })
+
+  it('stops observation and preview immediately after an emergency stop', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'huiagent-computer-stop-'))
+    temporary.push(root)
+    const paths: HuiAgentPaths = {
+      root,
+      app: join(root, 'App'),
+      data: join(root, 'Data'),
+      vm: join(root, 'VM'),
+      iso: join(root, 'ISO'),
+      downloads: join(root, 'Downloads'),
+      plugins: join(root, 'Plugins'),
+      skills: join(root, 'Skills'),
+      runtimes: join(root, 'Runtimes'),
+      browser: join(root, 'Browser'),
+      terminals: join(root, 'Terminal'),
+      artifacts: join(root, 'Artifacts'),
+      temp: join(root, 'Temp'),
+      backups: join(root, 'Backups')
+    }
+    const db = new HuiDatabase(':memory:')
+    const session = db.createSession()
+    const manager = new ComputerManager(
+      db,
+      new MemorySecretStore(),
+      paths,
+      join(root, 'missing-scripts')
+    )
+    try {
+      await manager.emergencyStop()
+      expect(await manager.frame(session.id)).toBeNull()
+      await expect(manager.observe(session.id)).rejects.toThrow('紧急停止')
+      await expect(
+        manager.regions(session.id, 'snapshot-1')
+      ).rejects.toThrow('紧急停止')
     } finally {
       db.close()
     }

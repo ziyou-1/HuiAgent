@@ -18,11 +18,13 @@ import type {
   AgentToolOption,
   ProviderProfile
 } from '@shared/contracts'
+import { createDefaultCutOutputProfile } from '@shared/contracts'
 import {
   DEFAULT_SUBAGENT_PROMPT,
   DEFAULT_SYSTEM_PROMPT
 } from '@shared/defaults'
 import { errorMessage } from '../../lib/format'
+import { VideoProfileEditor } from '../VideoProfileEditor'
 
 const sourceLabels: Record<AgentToolOption['source'], string> = {
   local: '本地文件与命令',
@@ -39,7 +41,8 @@ const sourceLabels: Record<AgentToolOption['source'], string> = {
   image: '图像',
   terminal: '终端',
   git: 'Git',
-  video: '视频'
+  video: '视频',
+  trendlume: 'Trendlume'
 }
 
 const templates: Array<{
@@ -87,7 +90,7 @@ const templates: Array<{
   {
     name: 'CutAgent',
     description: '视频自动化剪辑：导入素材、预览、报价、生产、评估与返工',
-    systemPrompt: `你是 HuiAgent 的视频剪辑子 Agent（CutAgent）。先检查并导入工作区素材，再生成带预览和报价的生产计划。只有 known-free 且 0 元的计划可以自动执行；付费或未知成本必须先获得用户确认。执行后用查询工具跟踪进度，用评估工具检查成片，必要时生成返工计划。不要编造素材 storageKey 或声称未验证的完成结果。`,
+    systemPrompt: `你是 HuiAgent 的视频剪辑子 Agent（CutAgent）。先检查并导入工作区素材，再生成带预览和费用明细的生产计划。费用只作为信息展示，不构成执行限制；除非用户明确要求先审阅或暂停，计划生成后直接执行。执行后用查询工具跟踪进度，用评估工具检查成片，必要时生成返工计划。用户要求字幕关键词高亮时，在 outputProfile 中填写 subtitleHighlightColor（默认 #FFD84D）和 subtitleHighlightKeywords（3-6 个有信息量的词）；未要求时留空。不要编造素材 storageKey 或声称未验证的完成结果。`,
     tools: [
       'list_directory',
       'read_file',
@@ -95,6 +98,7 @@ const templates: Array<{
       'cut_service_status',
       'cut_import_assets',
       'cut_list_assets',
+      'cut_list_voices',
       'cut_plan_production',
       'cut_plan_rework',
       'cut_execute_plan',
@@ -102,6 +106,28 @@ const templates: Array<{
       'cut_list_jobs',
       'cut_evaluate_job',
       'cut_cancel_job'
+    ]
+  },
+  {
+    name: 'VideoCreatorAgent',
+    description:
+      '视频创作：从主题或文案生成脚本、分镜、配音和成片，并在导出前完成技术与合规检查',
+    systemPrompt: `你是 HuiAgent 的视频创作子 Agent（VideoCreatorAgent）。你通过本机 Trendlume API 从主题或文案创建新视频。先用 trendlume_status 检查服务；用户指定音色或准备创建视频时，先用 trendlume_list_voices 获取当前 TTS 音色，并把用户选择的 voices[].id 作为 trendlume_create_video 的 voiceId。ComfyUI 只负责画面生成，不是 Trendlume 的旁白音色来源。用户要求字幕关键词高亮时，在 trendlume_create_video 中填写 subtitleHighlightColor（默认 #FFD84D）和 subtitleHighlightKeywords（3-6 个有信息量的词）；未要求时留空。用 trendlume_create_video 创建项目和任务，完成内容审批和生产后，必须依次调用 trendlume_check_artifact 和 trendlume_check_compliance；只有两项都 passed 才能调用 trendlume_export。不要操作 Trendlume 前端，不要自动发布，不要用 shell 或复制文件绕过导出闸门。`,
+    tools: [
+      'list_directory',
+      'read_file',
+      'trendlume_status',
+      'trendlume_list_projects',
+      'trendlume_list_voices',
+      'trendlume_get_task',
+      'trendlume_create_video',
+      'trendlume_approve_task',
+      'trendlume_start_production',
+      'trendlume_get_job',
+      'trendlume_retry_scene',
+      'trendlume_check_artifact',
+      'trendlume_check_compliance',
+      'trendlume_export'
     ]
   }
 ]
@@ -118,6 +144,8 @@ function newDraft(
     providerId: provider?.id ?? '',
     model: provider?.model ?? '',
     workspacePath: null,
+    videoProfile:
+      template?.name === 'CutAgent' ? createDefaultCutOutputProfile() : null,
     allowedTools: template?.tools ?? [],
     enabled: true
   }
@@ -234,6 +262,7 @@ export function AgentSettings({
       providerId: profile.providerId,
       model: profile.model,
       workspacePath: profile.workspacePath,
+      videoProfile: profile.videoProfile,
       allowedTools: profile.allowedTools,
       enabled: profile.enabled
     })
@@ -243,6 +272,7 @@ export function AgentSettings({
   const editorProvider = providers.find(
     (provider) => provider.id === editor?.providerId
   )
+  const editorHasVideoTools = editor?.name === 'CutAgent'
 
   return (
     <div className="settings-section">
@@ -490,11 +520,11 @@ export function AgentSettings({
           </div>
 
           <label>
-            <span>独立工作区</span>
+            <span>默认工作区</span>
             <div className="path-picker">
               <input
                 value={editor.workspacePath ?? ''}
-                placeholder="留空表示不使用本地文件工具"
+                placeholder="子 Agent 新会话的默认目录；留空表示不使用本地文件工具"
                 onChange={(event) =>
                   setEditor({
                     ...editor,
@@ -529,6 +559,22 @@ export function AgentSettings({
               }
             />
           </label>
+
+          {editorHasVideoTools && (
+            <details className="agent-video-profile" open>
+              <summary>
+                <span>新会话默认剪辑配置</span>
+                <small>每个 CutAgent 对话仍可单独覆盖</small>
+              </summary>
+              <VideoProfileEditor
+                value={editor.videoProfile ?? createDefaultCutOutputProfile()}
+                onChange={(videoProfile) =>
+                  setEditor({ ...editor, videoProfile })
+                }
+                description="作为新建 CutAgent 对话的默认值；每个对话可在聊天底部单独覆盖。"
+              />
+            </details>
+          )}
 
           <div className="tool-policy">
             <div className="tool-policy-head">

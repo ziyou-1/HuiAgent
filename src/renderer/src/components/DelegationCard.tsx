@@ -9,6 +9,12 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { ChatMessage, ToolPart } from '@shared/contracts'
+import {
+  selectVideoJobCards,
+  shouldExpandVideoJobCard,
+  videoJobKey,
+  type VideoJobCardSelection
+} from '@shared/activity'
 import { Markdown } from './Markdown'
 import { ToolActivity } from './ToolActivity'
 import { ToolCard } from './ToolCard'
@@ -21,9 +27,11 @@ export interface DelegationViewState {
 }
 
 function ChildMessage({
-  message
+  message,
+  videoJobCards
 }: {
   message: ChatMessage
+  videoJobCards: Map<string, VideoJobCardSelection>
 }): React.JSX.Element {
   if (message.role === 'user') {
     return (
@@ -55,11 +63,21 @@ function ChildMessage({
           if (part.type === 'attachment') return null
           if (part.status === 'pending') return null
           if (part.videoJob) {
+            const key = videoJobKey(part)
+            const selection = key ? videoJobCards.get(key) : undefined
+            if (
+              !selection ||
+              selection.part.toolCallId !== part.toolCallId
+            ) {
+              return null
+            }
             return (
               <ToolCard
                 key={part.toolCallId}
                 part={part}
                 showApprovalActions={false}
+                defaultOpen={shouldExpandVideoJobCard(selection)}
+                videoUpdateCount={selection.count}
               />
             )
           }
@@ -98,6 +116,14 @@ export function DelegationCard({
         : 'idle')
   const running = status === 'running' || part.status === 'running'
   const [expanded, setExpanded] = useState(running)
+  const videoJobCards = selectVideoJobCards(
+    (state?.messages ?? []).flatMap((message) =>
+      message.parts.filter(
+        (item): item is ToolPart =>
+          item.type === 'tool' && Boolean(item.videoJob)
+      )
+    )
+  )
 
   useEffect(() => {
     if (running) setExpanded(true)
@@ -184,7 +210,11 @@ export function DelegationCard({
             <div className="delegation-empty">正在等待子 Agent 输出...</div>
           )}
           {state?.messages.map((message) => (
-            <ChildMessage key={message.id} message={message} />
+            <ChildMessage
+              key={message.id}
+              message={message}
+              videoJobCards={videoJobCards}
+            />
           ))}
           {(state?.error || part.error) && (
             <div className="delegation-error">
