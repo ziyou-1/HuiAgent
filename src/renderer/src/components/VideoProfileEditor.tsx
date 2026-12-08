@@ -6,7 +6,8 @@ import {
   createDefaultCutOutputProfile,
   type CutOutputProfileSettings,
   type CutSpeechCatalog,
-  type CutVariant
+  type CutVariant,
+  type CutWorkflowCatalog
 } from '@shared/contracts'
 import { errorMessage } from '../lib/format'
 
@@ -61,6 +62,9 @@ export function VideoProfileEditor({
   const [catalog, setCatalog] = useState<CutSpeechCatalog | null>(null)
   const [voicesLoading, setVoicesLoading] = useState(false)
   const [voicesError, setVoicesError] = useState('')
+  const [workflows, setWorkflows] = useState<CutWorkflowCatalog | null>(null)
+  const [workflowsLoading, setWorkflowsLoading] = useState(false)
+  const [workflowsError, setWorkflowsError] = useState('')
 
   const loadVoices = useCallback(async (): Promise<void> => {
     setVoicesLoading(true)
@@ -74,9 +78,25 @@ export function VideoProfileEditor({
     }
   }, [])
 
+  const loadWorkflows = useCallback(async (): Promise<void> => {
+    setWorkflowsLoading(true)
+    setWorkflowsError('')
+    try {
+      setWorkflows(await window.hui.video.workflows())
+    } catch (error) {
+      setWorkflowsError(errorMessage(error))
+    } finally {
+      setWorkflowsLoading(false)
+    }
+  }, [])
+
   useEffect(() => {
     void loadVoices()
   }, [loadVoices])
+
+  useEffect(() => {
+    void loadWorkflows()
+  }, [loadWorkflows])
 
   useEffect(() => {
     setKeywordDraft(keywordText)
@@ -95,6 +115,22 @@ export function VideoProfileEditor({
     catalog &&
     !catalog.voices.some((voice) => voice.id === current.voice)
       ? current.voice
+      : null
+  const videoWorkflows = (workflows?.workflows ?? []).filter(
+    (workflow) => workflow.capability === 'video'
+  )
+  const defaultVideoWorkflow = videoWorkflows.find(
+    (workflow) => workflow.id === workflows?.defaultVideoWorkflowId
+  )
+  const currentWorkflowMissing =
+    Boolean(current.videoWorkflowId) &&
+    Boolean(workflows) &&
+    !videoWorkflows.some(
+      (workflow) =>
+        workflow.id === current.videoWorkflowId ||
+        workflow.name === current.videoWorkflowId
+    )
+      ? current.videoWorkflowId
       : null
 
   return (
@@ -236,6 +272,49 @@ export function VideoProfileEditor({
             onChange={(event) => update('videoSpeed', Number(event.target.value))}
           />
           <small>画面播放速度，与配音语速独立。</small>
+        </label>
+        <label className="video-profile-voice">
+          <span>
+            视频模型
+            <button
+              type="button"
+              className="video-profile-refresh"
+              disabled={disabled || workflowsLoading}
+              title="刷新 Autovideo 可用工作流"
+              onClick={() => void loadWorkflows()}
+            >
+              <RefreshCw size={11} className={workflowsLoading ? 'spin' : ''} />
+              {workflowsLoading ? '读取中' : '刷新'}
+            </button>
+          </span>
+          <select
+            value={current.videoWorkflowId}
+            disabled={disabled || workflowsLoading}
+            onChange={(event) => update('videoWorkflowId', event.target.value)}
+          >
+            <option value="">
+              跟随 Autovideo 默认
+              {defaultVideoWorkflow ? `（当前：${defaultVideoWorkflow.name}）` : ''}
+            </option>
+            {currentWorkflowMissing && (
+              <option value={currentWorkflowMissing}>
+                {currentWorkflowMissing}（当前值）
+              </option>
+            )}
+            {videoWorkflows.map((workflow) => (
+              <option value={workflow.id} key={workflow.id}>
+                {workflow.name}
+                {workflow.model ? ` · ${workflow.model}` : ''}
+              </option>
+            ))}
+          </select>
+          <small>
+            {workflowsError
+              ? `视频工作流读取失败：${workflowsError}`
+              : workflows
+                ? `${workflows.label} · ${videoWorkflows.length} 个视频工作流；只在需要 AI 生成画面时生效`
+                : '正在读取 Autovideo 视频工作流…'}
+          </small>
         </label>
       </div>
 

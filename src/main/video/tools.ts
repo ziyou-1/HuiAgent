@@ -15,6 +15,7 @@ import type { ToolExecutionResult, ToolSpec } from '../tools/types'
 import type { CutClient } from './cut-client'
 import type { CutJob, CutPlan } from './cut-types'
 import type { VideoServiceManager } from './video-service-manager'
+import { auditVideoFile, compactVideoAudit } from '../video-studio/quality'
 
 export interface VideoToolContext {
   db: HuiDatabase
@@ -529,7 +530,11 @@ const OUTPUT_PROFILE_INPUT_SCHEMA = {
     frameStep: { type: 'integer', minimum: 1, maximum: 64 },
     maxFrames: { type: 'integer', minimum: 1, maximum: 10000 },
     imageWorkflowId: { type: 'string' },
-    videoWorkflowId: { type: 'string' }
+    videoWorkflowId: {
+      type: 'string',
+      description:
+        '视频工作流名称或 id。只能使用「当前对话剪辑配置」里已选的值或 cut_list_workflows 返回的名称；用户没点名具体视频模型时省略该字段，沿用配置默认。模型名不等于工作流名，禁止自己编造（例如 qwen5b、Wan2.2）。'
+    }
   },
   additionalProperties: false
 } as const
@@ -927,6 +932,39 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       }
     },
     {
+      name: 'cut_list_workflows',
+      displayName: '查询视频工作流',
+      description:
+        '读取 Autovideo 已导入的 ComfyUI 工作流（id、名称、主模型文件）和 Mac 设置里的默认生视频工作流。用户点名想用某个视频模型/工作流出片时先调用本工具拿到准确名称或 id，再写进 outputProfile.videoWorkflowId；绝对不能把模型名（例如 qwen5b、Wan2.2）当成工作流名。',
+      source: 'video',
+      risk: 'read',
+      approval: 'never',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false
+      },
+      async execute(): Promise<ToolExecutionResult> {
+        const catalog = await client.listWorkflows()
+        const videos = catalog.workflows.filter((item) => item.capability === 'video')
+        return {
+          output: JSON.stringify(
+            {
+              ...catalog,
+              workflows: catalog.workflows,
+              usage:
+                'cut_plan_production/cut_plan_rework 的 outputProfile.videoWorkflowId 只能填写 workflows[].id 或 workflows[].name；用户没点名时省略，沿用剪辑配置默认'
+            },
+            null,
+            2
+          ),
+          summary: videos.length
+            ? `${catalog.label}：${videos.length} 个视频工作流`
+            : `${catalog.label}：没有可用的视频工作流`
+        }
+      }
+    },
+    {
       name: 'cut_list_voices',
       displayName: '查询配音音色',
       description:
@@ -989,12 +1027,31 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
           throw new Error('scenes 至少需要一个分镜')
         }
         const warnings = duplicateVisualWarnings(args.scenes)
+        const scenes = args.scenes.map((scene, index) =>
+          scene && typeof scene === 'object' && !Array.isArray(scene)
+            ? { ...scene, no: index + 1 }
+            : scene
+        )
+        const outputProfile = mergedOutputProfile(args, outputProfileDefaults)
+        if (
+          outputProfile.generateVideo === true &&
+          scenes.every((scene) => {
+            if (!scene || typeof scene !== 'object' || Array.isArray(scene)) return false
+            const visual = scene as Record<string, unknown>
+            return Boolean(visual.visual || (Array.isArray(visual.visuals) && visual.visuals.length)) &&
+              visual.animateVisual !== true
+          })
+        ) {
+          throw new Error(
+            '已启用 generateVideo，但所有分镜都使用现有画面且未设置 animateVisual: true，视频模型不会运行。要让上传图片中的人物动起来，请在对应分镜设置 animateVisual: true。'
+          )
+        }
         const plan = await client.createPlan({
           action: 'submit',
           externalSessionId: sessionId,
           ...(optionalString(args, 'title') ? { title: optionalString(args, 'title') } : {}),
-          inputSnapshot: { scenes: args.scenes },
-          outputProfile: mergedOutputProfile(args, outputProfileDefaults),
+          inputSnapshot: { scenes },
+          outputProfile,
           preview: args.preview !== false
         })
         let previewLocalPath: string | undefined
@@ -1219,7 +1276,7 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       name: 'cut_evaluate_job',
       displayName: '评估视频成片',
       description:
-        '对已结束的视频任务做本地规则评估：抽帧、黑帧、时长、画幅、音轨和字幕检查，并给出可执行的返工建议。不调用付费 Provider。',
+        '对已结束的视频任务做本地规则评估：抽帧、黑帧、时长、画幅、音轨和字幕检查，并给出可执行的返工建议。若成片已保存到本地，还会附加深度质量审计（冻结、亮度跳变、节奏、音频削波/静音）和关键帧。不调用付费 Provider。',
       source: 'video',
       risk: 'read',
       approval: 'never',
@@ -1233,10 +1290,43 @@ export function getVideoTools(context: VideoToolContext): ToolSpec[] {
       },
       async execute(input): Promise<ToolExecutionResult> {
         const args = inputRecord(input)
-        const evaluation = await client.evaluate(requiredString(args, 'jobId'))
+        const jobId = requiredString(args, 'jobId')
+        const evaluation = await client.evaluate(jobId)
+        const record = db.getVideoJobByAutovideoId(jobId)
+        let deepAudit: Awaited<ReturnType<typeof auditVideoFile>> | null = null
+        let deepAuditError: string | null = null
+        if (record?.localOutputPath) {
+          try {
+            deepAudit = await auditVideoFile({
+              filePath: record.localOutputPath
+            })
+          } catch (error) {
+            deepAuditError =
+              error instanceof Error ? error.message : String(error)
+          }
+        }
         return {
-          output: JSON.stringify(evaluation, null, 2),
-          summary: `评估结果：${evaluation.status}。${evaluation.summary}`
+          output: JSON.stringify(
+            {
+              ...evaluation,
+              deepAudit: deepAudit ? compactVideoAudit(deepAudit) : null,
+              deepAuditError
+            },
+            null,
+            2
+          ),
+          summary: `评估结果：${evaluation.status}。${evaluation.summary}${
+            deepAudit
+              ? ` 深度审计：${deepAudit.status}，${deepAudit.score} 分。`
+              : ''
+          }`,
+          attachments: deepAudit?.frames.map((frame) => ({
+            type: 'image' as const,
+            mimeType: 'image/png' as const,
+            data: frame.buffer.toString('base64'),
+            width: frame.width,
+            height: frame.height
+          }))
         }
       }
     },

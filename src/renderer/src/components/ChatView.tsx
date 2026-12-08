@@ -61,6 +61,7 @@ import {
   collectPendingApprovals,
   collectPendingQuestions,
   groupConversationTurns,
+  hasVisibleAssistantContent,
   selectVideoJobCards,
   shouldExpandVideoJobCard,
   videoJobKey,
@@ -362,6 +363,7 @@ function UserMessageRow({ message }: { message: ChatMessage }): React.JSX.Elemen
 function ConversationTurnView({
   turn,
   activeRunId,
+  runFinishedAt,
   delegations,
   canBranch,
   branching,
@@ -371,6 +373,7 @@ function ConversationTurnView({
 }: {
   turn: ConversationTurn
   activeRunId: string | null
+  runFinishedAt: string | null
   delegations: Record<string, DelegationViewState>
   canBranch: boolean
   branching: boolean
@@ -386,6 +389,9 @@ function ConversationTurnView({
           part.type === 'tool' && Boolean(part.videoJob)
       )
     )
+  )
+  const selectedVideoJobCallIds = new Set(
+    [...videoJobCards.values()].map((selection) => selection.part.toolCallId)
   )
   let activityRendered = false
   const hasAssistantContent = turn.assistantMessages.some(
@@ -407,6 +413,11 @@ function ConversationTurnView({
           </div>
           <div className="assistant-body">
             {turn.assistantMessages.map((message) => {
+              const hasVisibleContent = hasVisibleAssistantContent(message, {
+                selectedVideoJobCallIds,
+                activityRendered
+              })
+              if (!hasVisibleContent) return null
               const branchable =
                 canBranch &&
                 message.parts.length > 0 &&
@@ -475,6 +486,18 @@ function ConversationTurnView({
                     <ToolActivity
                       key={`activity:${turn.id}`}
                       parts={activityParts}
+                      active={Boolean(activeRunId)}
+                      startedAt={
+                        turn.user?.createdAt ??
+                        turn.assistantMessages[0]?.createdAt
+                      }
+                      finishedAt={
+                        activeRunId
+                          ? null
+                          : runFinishedAt ??
+                            lastMessage?.createdAt ??
+                            null
+                      }
                     />
                   )
                   })}
@@ -1221,6 +1244,12 @@ export function ChatView({
     setVideoProfileOpen(true)
   }
 
+  const prepareTalkPip = (): void => {
+    const video = attachments.find((attachment) => attachment.kind === 'video')
+    setInput(`请使用 Remotion 口播画中画功能制作 9:16 竖屏视频，原片放右下角竖屏画中画，画面与原声同步设为 1.25 倍速。根据口播内容制作动态文案，分镜从原片开头连续覆盖到片尾。${video ? `使用我附上的视频「${video.name}」作为原片。` : '我会附上视频，或者提供工作区中的原片路径。'}`)
+    textareaRef.current?.focus()
+  }
+
   const saveVideoProfile = async (): Promise<void> => {
     if (!session || !videoProfileDraft) return
     setVideoProfileSaving(true)
@@ -1549,25 +1578,6 @@ export function ChatView({
             </button>
           </div>
         )}
-        {session?.runStatus === 'error' && session.runError && (
-          <div className="task-run-banner error">
-            <ShieldAlert size={16} />
-            <div>
-              <strong>上次任务执行失败</strong>
-              <span>{session.runError}</span>
-            </div>
-          </div>
-        )}
-        {session?.runStatus === 'interrupted' && (
-          <div className="task-run-banner interrupted">
-            <ShieldAlert size={16} />
-            <div>
-              <strong>上次任务被中断</strong>
-              <span>{session.runError ?? '应用退出时任务尚未完成，可重新发送任务继续。'}</span>
-            </div>
-          </div>
-        )}
-
         {messages.length === 0 ? (
           <div className="welcome">
             <div className="welcome-orbit">
@@ -1611,6 +1621,11 @@ export function ChatView({
                 activeRunId={
                   index === turns.length - 1 ? activeRunId : null
                 }
+                runFinishedAt={
+                  index === turns.length - 1
+                    ? session?.runFinishedAt ?? null
+                    : null
+                }
                 delegations={delegations}
                 canBranch={!activeRunId}
                 branching={branching}
@@ -1624,6 +1639,27 @@ export function ChatView({
       </div>
 
       <div className="composer-wrap">
+        {session?.runStatus === 'error' && session.runError && (
+          <div className="task-run-banner error docked" role="alert">
+            <ShieldAlert size={16} />
+            <div>
+              <strong>上次任务执行失败</strong>
+              <span>{session.runError}</span>
+            </div>
+          </div>
+        )}
+        {session?.runStatus === 'interrupted' && (
+          <div className="task-run-banner interrupted docked" role="status">
+            <ShieldAlert size={16} />
+            <div>
+              <strong>上次任务被中断</strong>
+              <span>
+                {session.runError ??
+                  '应用退出时任务尚未完成，可重新发送任务继续。'}
+              </span>
+            </div>
+          </div>
+        )}
         {composerError && <div className="inline-warning">{composerError}</div>}
         {!provider && (
           <div className="inline-warning">
@@ -2146,6 +2182,18 @@ export function ChatView({
                 <ListTodo size={13} />
                 <span>{session?.planMode ? '计划中' : '计划'}</span>
               </button>
+              {isCutAgent && (
+                <button
+                  type="button"
+                  className="composer-chip video-profile"
+                  title="使用 Remotion 制作动态文案和右下角原片画中画；请附上视频或提供工作区路径"
+                  disabled={!session || busy}
+                  onClick={prepareTalkPip}
+                >
+                  <Film size={13} />
+                  <span>口播画中画</span>
+                </button>
+              )}
               {isCutAgent && (
                 <button
                   type="button"

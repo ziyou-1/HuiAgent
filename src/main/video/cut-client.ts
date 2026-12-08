@@ -10,7 +10,9 @@ import type {
   CutJob,
   CutPlan,
   CutPlanExecution,
-  CutSpeechCatalog
+  CutSpeechCatalog,
+  CutWorkflowCatalog,
+  CutWorkflowOption
 } from './cut-types'
 import type { VideoServiceManager } from './video-service-manager'
 
@@ -24,9 +26,7 @@ export class VideoServiceUnavailableError extends Error {
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
 
 export class CutClient {
-  constructor(private readonly manager: VideoServiceManager) {}
-
-  async health(): Promise<CutHealth> {
+  constructor(private readonly manager: VideoServiceManager) {}  async health(): Promise<CutHealth> {
     const health = await this.request<CutHealth>('/api/v1/cut/health')
     if (health.cutApiVersion !== 1) {
       throw new VideoServiceUnavailableError(
@@ -115,6 +115,50 @@ export class CutClient {
 
   async listVoices(): Promise<CutSpeechCatalog> {
     return this.request('/api/v1/cut/voices', {}, 20_000)
+  }
+
+  /**
+   * Autovideo 已导入的 ComfyUI 工作流。
+   * workflow-options 是轻量接口；老版本 Autovideo 没有它时退回完整工作流列表。
+   */
+  async listWorkflows(): Promise<CutWorkflowCatalog> {
+    const light = await this.request<{
+      items?: CutWorkflowOption[]
+      defaults?: { videoWorkflowId?: string }
+    }>('/api/v1/comfy/workflow-options', {}, 20_000).catch(async () => {
+      const [full, settings] = await Promise.all([
+        this.request<{ items?: Array<CutWorkflowOption & { graph?: unknown }> }>(
+          '/api/v1/comfy/workflows',
+          {},
+          20_000
+        ),
+        this.request<{ settings?: { videoWorkflowId?: string } }>(
+          '/api/v1/comfy/settings',
+          {},
+          20_000
+        )
+      ])
+      return {
+        items: (full.items ?? []).map((item) => ({
+          id: item.id,
+          name: item.name,
+          capability: item.capability,
+          model: item.model || primaryModelOf(item.graph)
+        })),
+        defaults: { videoWorkflowId: settings.settings?.videoWorkflowId ?? '' }
+      }
+    })
+    return {
+      label: 'Autovideo · Mac ComfyUI',
+      workflows: (light.items ?? []).filter(
+        (item): item is CutWorkflowOption =>
+          Boolean(item) &&
+          typeof item.id === 'string' &&
+          typeof item.name === 'string' &&
+          (item.capability === 'image' || item.capability === 'video')
+      ),
+      defaultVideoWorkflowId: light.defaults?.videoWorkflowId ?? ''
+    }
   }
 
   async downloadAssetSheet(
@@ -343,4 +387,27 @@ export class CutClient {
     }
     return String(details).slice(0, 1_500)
   }
+}
+
+/** 从 API 工作流图里取主模型文件名，供老版本 Autovideo 的完整列表兜底。 */
+function primaryModelOf(graph: unknown): string {
+  if (!graph || typeof graph !== 'object' || Array.isArray(graph)) return ''
+  for (const node of Object.values(graph as Record<string, unknown>)) {
+    const record = node as
+      | { class_type?: unknown; inputs?: Record<string, unknown> }
+      | null
+    if (!record) continue
+    if (
+      !['UNETLoader', 'CheckpointLoaderSimple', 'CheckpointLoader'].includes(
+        String(record.class_type)
+      )
+    ) {
+      continue
+    }
+    for (const key of ['unet_name', 'ckpt_name']) {
+      const value = record.inputs?.[key]
+      if (typeof value === 'string' && value) return value
+    }
+  }
+  return ''
 }

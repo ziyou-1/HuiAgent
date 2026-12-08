@@ -51,6 +51,12 @@ export interface CutOutputProfileSettings {
   voice: string
   voiceSpeed: number
   videoSpeed: number
+  /**
+   * Autovideo 的视频工作流（id 或名称）。
+   * 空字符串表示跟随 Autovideo「Mac · ComfyUI 设置」里的默认生视频工作流。
+   * 只在需要 AI 生成画面时生效；模型名不等于工作流名，不能填 qwen5b 这类猜测值。
+   */
+  videoWorkflowId: string
 }
 
 export function createDefaultCutOutputProfile(): CutOutputProfileSettings {
@@ -71,7 +77,8 @@ export function createDefaultCutOutputProfile(): CutOutputProfileSettings {
     targetLanguage: 'en',
     voice: 'default',
     voiceSpeed: 1,
-    videoSpeed: 1
+    videoSpeed: 1,
+    videoWorkflowId: ''
   }
 }
 
@@ -194,7 +201,11 @@ export function normalizeCutOutputProfile(
       defaults.videoSpeed,
       0.5,
       2
-    )
+    ),
+    videoWorkflowId:
+      typeof raw.videoWorkflowId === 'string'
+        ? raw.videoWorkflowId.trim().slice(0, 120)
+        : defaults.videoWorkflowId
   }
 }
 
@@ -390,6 +401,22 @@ export interface CutSpeechCatalog {
   voices: CutVoice[]
 }
 
+/** Autovideo 里已导入的 ComfyUI 工作流，供剪辑配置下拉框使用。 */
+export interface CutWorkflowOption {
+  id: string
+  name: string
+  capability: 'image' | 'video'
+  /** 工作流加载的主模型文件；老版本 Autovideo 可能为空 */
+  model: string
+}
+
+export interface CutWorkflowCatalog {
+  label: string
+  workflows: CutWorkflowOption[]
+  /** Autovideo Mac 设置里的默认生视频工作流 id */
+  defaultVideoWorkflowId: string
+}
+
 export type VideoServicePhase =
   | 'stopped'
   | 'starting'
@@ -399,6 +426,7 @@ export type VideoServicePhase =
 
 export interface VideoServiceSettings {
   projectRoot: string
+  remotionProjectRoot?: string
   baseUrl: string
   autoStart: boolean
   idleStopMinutes: number
@@ -687,6 +715,8 @@ export interface ProviderModelOption {
   id: string
   name: string
   owner: string
+  maxOutputTokens?: number
+  reasoning?: boolean
 }
 
 export interface MagpieDiscovery {
@@ -1402,6 +1432,7 @@ export interface HuiApi {
     getSettings(): Promise<VideoServiceSettings>
     saveSettings(settings: VideoServiceSettings): Promise<VideoServiceSettings>
     voices(): Promise<CutSpeechCatalog>
+    workflows(): Promise<CutWorkflowCatalog>
     status(): Promise<VideoServiceStatus>
     test(): Promise<{ ok: boolean; message: string }>
     start(): Promise<VideoServiceStatus>

@@ -13,6 +13,7 @@ import type { SecretStore } from '../security/secret-store'
 import type { ToolSpec } from '../tools/types'
 import { isExternalToolPath, resolveToolPath } from '../tools/workspace'
 import { fetchNetworkResource, readFetchBodyLimited } from '../web/safe-fetch'
+import { analyzeImageQuality } from './image-quality'
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 const MAX_IMAGE_API_BYTES = 40 * 1024 * 1024
@@ -141,9 +142,17 @@ export class ImageManager {
           if (!['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(extension)) {
             throw new Error('仅支持 PNG、JPEG、WebP 或 GIF')
           }
-          const attachment = await this.toAttachment(await readFile(target))
+          const bytes = await readFile(target)
+          const quality = await analyzeImageQuality(bytes).catch(() => null)
+          const attachment = await this.toAttachment(bytes)
+          const qualityWarning =
+            quality?.blank === true
+              ? `\n警告：检测到图片近似全黑或纯色（亮度 ${Math.round(
+                  quality.meanBrightness
+                )}，色差 ${quality.maxChannelDeviation.toFixed(1)}）。这通常表示裁剪区域无效或页面尚未渲染；不要继续微调坐标重复裁剪同一截图，请改读原始附件或向用户报告。`
+              : ''
           return {
-            output: `已读取图片：${requested}（${info.size} 字节）`,
+            output: `已读取图片：${requested}（${info.size} 字节）${qualityWarning}`,
             attachments: [attachment]
           }
         }

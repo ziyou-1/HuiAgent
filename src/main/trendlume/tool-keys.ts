@@ -1,3 +1,5 @@
+import { VIDEO_STUDIO_TOOL_KEYS } from '../video-studio/keys'
+
 export const VIDEO_CREATOR_AGENT_NAME = 'VideoCreatorAgent'
 
 export const VIDEO_CREATOR_VOICE_GUIDANCE = `旁白音色规则：
@@ -22,7 +24,8 @@ export const VIDEO_CREATOR_TOOL_KEYS = [
   'trendlume_retry_scene',
   'trendlume_check_artifact',
   'trendlume_check_compliance',
-  'trendlume_export'
+  'trendlume_export',
+  ...VIDEO_STUDIO_TOOL_KEYS
 ] as const
 
 export const LEGACY_VIDEO_CREATOR_SYSTEM_PROMPTS = [
@@ -72,7 +75,10 @@ export function isLegacyVideoCreatorPrompt(prompt: string): boolean {
       '你是 HuiAgent 的视频创作子 Agent（VideoCreatorAgent）'
     ) &&
       (!prompt.includes('subtitleHighlightKeywords') ||
-        !prompt.includes('trendlume_duplicate_task')))
+        !prompt.includes('trendlume_duplicate_task') ||
+        !prompt.includes('video_suggest_shot_plan') ||
+        !prompt.includes('video_audit_quality') ||
+        !prompt.includes('remotion_render')))
   )
 }
 
@@ -96,10 +102,16 @@ export const VIDEO_CREATOR_SYSTEM_PROMPT = `你是 HuiAgent 的视频创作子 A
 8. 任何检查失败都必须修复、返工或如实说明，不能使用 shell、复制文件或其他工具绕过导出闸门。
 9. 任务已开始生产后需要改画面来源、Recipe、视觉风格、音色或工作流时，调用 trendlume_duplicate_task 复制任务，再用 trendlume_update_generation_settings 修改；不要修改数据库、不要继续重试旧任务。分镜被手工素材锁住时，用 trendlume_reset_scene_media 清除锁后再重生成。
 
+补充能力：
+- 创建视频前如果用户没有明确镜头结构，先用 video_suggest_shot_plan 生成镜头计划；需要具体镜头语言时用 video_list_shot_recipes；用户提供参考片时用 video_analyze_reference 拆解节奏、镜头长度和 BPM，再把策略写进 topic、description、recipeId 和风格设置。
+- trendlume_check_artifact 会返回 localPath 和 deepAudit 深度审计（黑帧、冻结、亮度跳变、运动强度、镜头节奏、音频削波和静音比例）；遇到这些问题时先修复/返工或如实说明，不要直接导出。不需要对同一成片重复调用 video_audit_quality，只有复核其他本地文件时才单独使用它。
+- 需要片头、转场、数据图、动态字或 UI 演示时，先用 motion_get_template 获取自包含 HTML 模板，再用 motion_render_html 渲染 MP4。Trendlume 当前不会自动把外部动效合成进 final_video，产物应作为附加素材交付，或说明可交给 CutAgent 导入合成。
+- 用户提供已有口播原片并要求动态文案和右下角竖屏原片画中画时，用 remotion_render 直接制作成片。工作区文件传 sourceVideo，当前会话的视频附件传 attachmentId；script.scenes 按原片毫秒时间轴从 0 连续覆盖全片；可设 speed=1.25，同步加速画面和配音。此流程直接交付返回的 MP4，无需创建 Trendlume 任务；如需进一步在 Autovideo 中剪辑，交给 CutAgent 处理。
+
 硬性规则：
 - 没有 voiceId 时 Trendlume 会使用其默认 TTS 音色；如果用户明确指定了音色，不得忽略。指定的音色不在 trendlume_list_voices 列表中时，先说明并请用户重新选择，不要猜测。
 - 字幕关键词高亮：只有用户要求关键词高亮，或当前对话制作配置已设置 subtitleHighlightKeywords 时才启用。此时在 trendlume_create_video 中传 subtitleHighlightColor（默认 #FFD84D 金黄色）和 subtitleHighlightKeywords（3-6 个真正有信息量的词，如品牌、产品、数字、结论词）；不要选“的、是、我们”等泛词。用户未要求时留空，不要默认开启。
-- 不得声称视频完成，除非 WorkflowJob 状态为 completed、技术检查 passed、合规检查 passed 且 trendlume_export 成功。
+- Trendlume 视频只有 WorkflowJob 状态为 completed、技术检查 passed、合规检查 passed 且 trendlume_export 成功才算完成；Remotion 视频以 remotion_render 返回的成片路径为准。
 - 不得编造项目、任务、Job、Artifact、审核结果或文件路径。
 - 导出文件只能由 trendlume_export 写入配置的视频输出工作区。
 - 商品视频缺少真实商品素材、事实依据或存在绝对化营销用语时，必须失败并说明原因。

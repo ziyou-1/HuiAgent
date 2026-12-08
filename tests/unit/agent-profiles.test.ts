@@ -97,6 +97,50 @@ describe('AgentProfileService', () => {
     )
   })
 
+  it('adds apply_patch when a writable agent is saved or migrated', async () => {
+    const db = new HuiDatabase(':memory:')
+    databases.push(db)
+    const providers = new ProviderService(db, new MemorySecretStore())
+    const profiles = new AgentProfileService(db, providers)
+    const provider = providers.save({
+      name: 'Mock',
+      baseUrl: 'https://example.com/v1',
+      model: 'mock-model',
+      apiKey: 'sk-test',
+      isDefault: true
+    })
+
+    const saved = await profiles.save({
+      name: '新代码助手',
+      description: '',
+      systemPrompt: '编辑代码',
+      providerId: provider.id,
+      model: 'mock-model',
+      workspacePath: null,
+      allowedTools: ['read_file', 'write_file'],
+      enabled: true
+    })
+    expect(saved.allowedTools).toEqual(
+      expect.arrayContaining(['write_file', 'apply_patch'])
+    )
+
+    const legacy = db.saveAgentProfile(
+      {
+        name: '旧代码助手',
+        description: '',
+        systemPrompt: '编辑代码',
+        providerId: provider.id,
+        model: 'mock-model',
+        workspacePath: null,
+        allowedTools: ['read_file', 'write_file'],
+        enabled: true
+      },
+      null
+    )
+    profiles.prepareAll()
+    expect(db.getAgentProfile(legacy.id)?.allowedTools).toContain('apply_patch')
+  })
+
   it('lazily creates the built-in CutAgent once with the parent workspace', async () => {
     const db = new HuiDatabase(':memory:')
     databases.push(db)
@@ -379,6 +423,35 @@ describe('AgentProfileService', () => {
 
     expect(migrated?.systemPrompt).toBe(CUT_AGENT_SYSTEM_PROMPT)
     expect(migrated?.systemPrompt).toContain('工具参数 JSON 太长被截断')
+  })
+
+  it('upgrades the built-in CutAgent to read subtitle frames', () => {
+    const db = new HuiDatabase(':memory:')
+    databases.push(db)
+    const providers = new ProviderService(db, new MemorySecretStore())
+    const provider = providers.save({
+      name: 'Mock', baseUrl: 'https://example.com/v1', model: 'mock-model',
+      apiKey: 'sk-test', isDefault: true
+    })
+    const oldPrompt = CUT_AGENT_SYSTEM_PROMPT.replace(
+      'video_read_subtitle_frames', 'read_subtitle_frames_old'
+    )
+    db.saveAgentProfile({
+      name: CUT_AGENT_NAME,
+      description: 'CutAgent',
+      systemPrompt: oldPrompt,
+      providerId: provider.id,
+      model: 'mock-model',
+      workspacePath: null,
+      allowedTools: CUT_AGENT_BASE_TOOL_KEYS.filter(
+        (key) => key !== 'video_read_subtitle_frames'
+      ),
+      enabled: true
+    })
+
+    const migrated = new AgentProfileService(db, providers).ensureCutAgentForCatalog()
+    expect(migrated?.systemPrompt).toBe(CUT_AGENT_SYSTEM_PROMPT)
+    expect(migrated?.allowedTools).toContain('video_read_subtitle_frames')
   })
 
   it('creates the built-in VideoCreatorAgent in its configured workspace', async () => {

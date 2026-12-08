@@ -249,7 +249,13 @@ function safeParseModels(value: unknown): ProviderModelOption[] {
       .map((item) => ({
         id: item.id,
         name: item.name,
-        owner: typeof item.owner === 'string' ? item.owner : ''
+        owner: typeof item.owner === 'string' ? item.owner : '',
+        ...(typeof item.maxOutputTokens === 'number' &&
+        Number.isFinite(item.maxOutputTokens) &&
+        item.maxOutputTokens > 0
+          ? { maxOutputTokens: Math.floor(item.maxOutputTokens) }
+          : {}),
+        ...(item.reasoning === true ? { reasoning: true } : {})
       }))
   } catch {
     return []

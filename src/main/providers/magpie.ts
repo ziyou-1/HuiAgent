@@ -109,13 +109,21 @@ function parseModels(payload: unknown): ProviderModelOption[] {
     const id = item.id.trim()
     if (seen.has(id)) continue
     seen.add(id)
+    const maxOutputTokens =
+      typeof item.max_output_tokens === 'number' &&
+      Number.isFinite(item.max_output_tokens) &&
+      item.max_output_tokens > 0
+        ? Math.floor(item.max_output_tokens)
+        : undefined
     models.push({
       id,
       name:
         typeof item.display_name === 'string' && item.display_name.trim()
           ? item.display_name.trim()
           : id,
-      owner: typeof item.owned_by === 'string' ? item.owned_by : ''
+      owner: typeof item.owned_by === 'string' ? item.owned_by : '',
+      ...(maxOutputTokens ? { maxOutputTokens } : {}),
+      ...(item.reasoning === true ? { reasoning: true } : {})
     })
   }
   if (models.length === 0) throw new Error('Magpie 没有返回可用模型')

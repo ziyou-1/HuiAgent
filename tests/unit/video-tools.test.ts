@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createDefaultCutOutputProfile } from '../../src/shared/contracts'
 import { AttachmentService } from '../../src/main/attachments/attachment-service'
@@ -10,6 +12,7 @@ import type { CutClient } from '../../src/main/video/cut-client'
 import type { VideoServiceManager } from '../../src/main/video/video-service-manager'
 import { getVideoTools } from '../../src/main/video/tools'
 
+const run = promisify(execFile)
 const temporaryDirectories: string[] = []
 const databases: HuiDatabase[] = []
 
@@ -45,6 +48,60 @@ async function fixture(): Promise<{
 }
 
 describe('video tools', () => {
+  it('rejects a video plan that would skip every VIDEO step for uploaded images', async () => {
+    const { db, attachments, directory, sessionId } = await fixture()
+    let planned = false
+    const client = {
+      createPlan: async () => {
+        planned = true
+        return { id: 'unexpected-plan', estimate: { total: 0 }, preview: null }
+      }
+    } as unknown as CutClient
+    const tool = getVideoTools({
+      db,
+      attachments,
+      manager: {} as VideoServiceManager,
+      client,
+      workspacePath: directory,
+      sessionId,
+      previewDir: directory
+    }).find((item) => item.name === 'cut_plan_production')!
+
+    await expect(tool.execute({
+      scenes: [{ text: '人物说话', visual: 'library/person.jpg', animateVisual: false }],
+      outputProfile: { generateVideo: true, videoWorkflowId: 'workflow-video' },
+      preview: false
+    })).rejects.toThrow(/animateVisual.*true/)
+    expect(planned).toBe(false)
+  })
+
+  it('numbers scenes before sending a production plan to Autovideo', async () => {
+    const { db, attachments, directory, sessionId } = await fixture()
+    let request: Record<string, unknown> | undefined
+    const client = {
+      createPlan: async (input: Record<string, unknown>) => {
+        request = input
+        return { id: 'plan-unnumbered', estimate: { total: 0 }, preview: null }
+      }
+    } as unknown as CutClient
+    const tool = getVideoTools({
+      db,
+      attachments,
+      manager: {} as VideoServiceManager,
+      client,
+      workspacePath: directory,
+      sessionId,
+      previewDir: directory
+    }).find((item) => item.name === 'cut_plan_production')!
+    await tool.execute({
+      scenes: [{ text: '第一镜' }, { no: 20, text: '第二镜' }],
+      preview: false
+    })
+    expect(request?.inputSnapshot).toEqual({
+      scenes: [{ no: 1, text: '第一镜' }, { no: 2, text: '第二镜' }]
+    })
+  })
+
   it('exposes the exact scene and output-profile fields used by Autovideo', async () => {
     const { db, attachments, directory, sessionId } = await fixture()
     const tool = getVideoTools({
@@ -468,4 +525,68 @@ describe('video tools', () => {
       unavailable!.requiresApproval?.({ planId: 'plan-paid' })
     ).resolves.toBe(true)
   })
+
+  it('attaches a deep audit to a succeeded job evaluation', async () => {
+    const { db, attachments, directory, sessionId } = await fixture()
+    const videoPath = join(directory, 'output.mp4')
+    await run('ffmpeg', [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=#3366ff:s=320x180:d=1.2',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:duration=1.2',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-shortest',
+      videoPath
+    ])
+    db.saveVideoJob({
+      autovideoJobId: 'job-eval',
+      sessionId,
+      status: 'SUCCEEDED',
+      localOutputPath: videoPath
+    })
+    const tool = getVideoTools({
+      db,
+      attachments,
+      manager: {} as VideoServiceManager,
+      client: {
+        evaluate: async () => ({
+          jobId: 'job-eval',
+          evaluatedAt: Date.now(),
+          status: 'pass' as const,
+          summary: 'ok',
+          artifact: null,
+          frames: [],
+          issues: [],
+          suggestedRework: [],
+          needsHuman: false
+        })
+      } as unknown as CutClient,
+      workspacePath: directory,
+      sessionId,
+      previewDir: directory
+    }).find((item) => item.name === 'cut_evaluate_job')
+
+    const result = await tool!.execute({ jobId: 'job-eval' })
+    const output = typeof result === 'string' ? result : result.output
+    const producedAttachments =
+      typeof result === 'string' ? [] : result.attachments ?? []
+
+    expect(output).toContain('deepAudit')
+    expect(output).toContain('"frameCount"')
+    expect(output).not.toContain('"buffer"')
+    expect(producedAttachments.length).toBeGreaterThan(0)
+  }, 60_000)
 })

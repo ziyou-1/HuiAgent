@@ -22,7 +22,7 @@ HuiAgent 是一个本地优先的 Windows 桌面个人智能体。它支持流�
 - **紧急停止**：全局快捷键 `Ctrl+Alt+Shift+H` 取消当前任务、退出手动接管并阻止后续自动输入。
 - **工作区隔离**：`ask` / `auto` 默认阻止越界路径，外部路径必须逐次批准；`full` 才解除路径限制。
 - **长期记忆**：SQLite + FTS5 trigram，支持中文检索；Agent 可主动保存、搜索、删除记忆。
-- **自动摘要**：超过 20 条未摘要消息后压缩旧对话，仅保留最近 12 条原文进入上下文。
+- **自动摘要**：超过 20 条未摘要消息后压缩旧对话，仅保留最近 12 条原文进入上下文；长任务运行中每 20 个模型步骤也会生成检查点摘要。当前运行的任务文本和原始附件始终作为固定锚点保留，不会因最近消息轮换而丢失。
 - **MCP 支持**：连接本地 stdio 服务或远程 Streamable HTTP 服务，支持 Bearer 请求头。
 - **外部插件**：可从 npm、Git 或本地文件夹安装插件，支持启停、重载、卸载和工具审批；兼容 DeepSeek Harness 的工具 / 系统提示词插件。
 - **技能系统**：从本地文件夹或 GitHub 安装 `SKILL.md` 技能包，支持按需加载说明、读取 references/assets，并在审批后运行 Python、Node 或 PowerShell 脚本。
@@ -88,7 +88,7 @@ HuiAgent 将 Agent 拆成三层：
 - 父 Agent 只传递任务目标、必要资料和期望输出，不继承父会话历史。
 - 子 Agent 使用自己的模型、工作区、工具和私有记忆，只把最终结果回传给父 Agent。
 - 子 Agent 继承父会话的权限模式，工具审批仍按该模式生效；停止根任务会取消其子任务。
-- 单次根任务最多委派 6 次，不允许递归委派。普通任务不设默认步数、工具调用次数或 token 上限，会持续执行到完成、失败或用户停止；同一工具、相同参数和相同结果连续出现 3 次时会触发死循环保护。
+- 不允许递归委派。普通任务不会因为步数较多而自行停止；服务端会识别相同调用、相同读取结果和“参数在变但输出不变”的循环，并在单次运行超过 500 个模型步骤或 2 小时时熔断。触发后必须以明确错误结束，不能继续静默重试。
 - 委派子会话可从工具卡“转为独立会话”，之后进入对应子 Agent 的侧栏工作区继续聊天。
 
 委派会话固定使用隔离 Agent 虚拟机，不能继承根会话的“当前 Windows”目标；转为独立会话后仍需按现有双重确认流程切换目标。
@@ -113,6 +113,8 @@ HuiAgent 与 Autovideo 保持独立部署。根 Agent 首次把视频任务委�
 - 最终成片硬链接或复制到 CutAgent 工作区 `outputs/YYYY-MM-DD/`，预览保存在 HuiAgent 产物目录。
 
 CutAgent 工具包括：`cut_service_status`、`cut_import_assets`、`cut_list_assets`、`cut_list_voices`、`cut_plan_production`、`cut_plan_rework`、`cut_execute_plan`、`cut_query_job`、`cut_list_jobs`、`cut_evaluate_job` 和 `cut_cancel_job`。音色列表直接读取 Autovideo 当前 TTS 服务；ComfyUI 模式下与 `DLFCosyVoiceTTS` 节点选项保持一致。HuiAgent 不调用 Autovideo 自带的 LLM Agent。
+
+CutAgent 还会在 `cut_evaluate_job` 中附加本地深度质量审计：黑帧、冻结、亮度跳变、运动强度、镜头节奏、音频削波和静音比例，并返回关键帧与返工建议。
 
 ## 视频创作 VideoCreatorAgent
 
@@ -143,6 +145,20 @@ CutAgent 工具包括：`cut_service_status`、`cut_import_assets`、`cut_list_a
 - Trendlume 工作台地址可在“设置 → 视频”中修改，默认 `http://127.0.0.1:3001`。
 
 VideoCreatorAgent 工具包括：`trendlume_status`、`trendlume_list_projects`、`trendlume_get_task`、`trendlume_create_video`、`trendlume_approve_task`、`trendlume_start_production`、`trendlume_get_job`、`trendlume_retry_scene`、`trendlume_check_artifact`、`trendlume_check_compliance` 和 `trendlume_export`。
+
+## 共享视频工作室工具
+
+`CutAgent` 与 `VideoCreatorAgent` 共用一组视频工作室工具，用于把“像 PPT、卡帧、闪、没声音、镜头语言散”的问题前置到规划和验收阶段：
+
+- `video_list_shot_recipes`：查询镜头配方卡，覆盖钩子、产品揭示、功能证明、UI 演示、匹配剪辑、甩镜、一镜到底、数据打点和 CTA。
+- `video_suggest_shot_plan`：按主题、平台和时长生成镜头计划，包含镜头配方、时长、相机、转场、声音和文字提示。
+- `video_analyze_reference`：拆解参考片的镜头长度、切点、静止比例、黑场、冻结、音量、静音比例和估计 BPM。
+- `video_audit_quality`：对本地成片做深度质量审计，输出分数、问题列表、返工建议和关键帧。
+- `motion_get_template`：返回自包含 HTML 动效模板，内置 `window.__seek(timeMs)` 逐帧接口。
+- `motion_render_html`：把 HTML 动效逐帧渲染成 MP4，适合片头、转场、数据图、动态字和 UI 演示；渲染后可通过 `cut_import_assets` 导入 Autovideo。
+- `remotion_render`：将口播原片、可选独立音频与分镜文案渲染为带动态字和原片竖屏画中画的成片。在“设置 → 视频”选择 Remotion 工程目录，并在该目录运行 `npm install`。传入工作区内的 `sourceVideo`、`script.scenes`（`fromMs`/`toMs` 是原片时间轴）、可选 `audio`、`speed`（如 `1.25`），输出到工作区的 `remotion-output/`；可直接交付，也可再用 `cut_import_assets` 导入。
+
+`trendlume_check_artifact` 同样会附加深度质量审计，供 VideoCreatorAgent 在导出前判断是否返工。
 
 ## 开发环境
 
@@ -189,13 +205,26 @@ Model: deepseek-chat
 | --- | --- | --- |
 | `list_directory` | 读取 | 最多 300 个条目，递归深度 3 |
 | `read_file` | 读取 | 单个文件最大 1 MB |
-| `write_file` | 写入 | 单个文件最大 1 MB |
-| `apply_patch` | 写入 | 受控多文件补丁；上下文必须精确匹配，单次最多 40 个文件 |
+| `write_file` | 写入 | 只创建新文件；已有文件不可覆盖，单个文件最大 1 MB |
+| `apply_patch` | 写入 | 修改现有文件的首选方式；上下文必须精确匹配，单次最多 40 个文件 |
 | `run_command` | 执行 | PowerShell，超时 120 秒，输出截断至 50 KB |
 | `todo_write` | 读取 | 不依赖工作区；维护多步骤任务清单，最多一个进行中事项 |
 | `ask_user_question` | 读取 | 不依赖工作区；暂停任务，等待用户选择或自由回答 |
 
-修改现有文件时优先使用 `apply_patch`，避免模型用 `write_file` 整文件覆盖。HuiAgent 从工作区、Git 仓库根目录以及当前工具实际访问的子目录加载 `AGENTS.md`；更接近目标文件的规则优先，但不得覆盖系统安全策略和用户明确指令。
+### Codex 式文件编辑
+
+HuiAgent 采用与 Codex 相同的核心编辑流程：
+
+- 先读取目标文件和必要上下文，再生成最小补丁。
+- 修改已有文件必须使用 `apply_patch`；`write_file` 只能创建新文件。
+- 小于补丁适合单次完成，较大文件先创建最小骨架，再用多个小补丁逐段补全。
+- 补丁上下文不匹配时重新读取目标区域，不用整文件覆盖规避。
+- 补丁完成后运行最相关的测试或构建；不重复读取刚刚确认的文件。
+- 不使用 PowerShell 重定向、`Set-Content`、`Out-File` 或 `sed` 绕过编辑工具。
+
+运行时不会设置固定的主生成 token 上限。工具参数 JSON 被截断时，HuiAgent 会把错误作为可恢复的工具结果返回给模型，并提示改用 `apply_patch` 分段完成，而不是直接终止整个会话。
+
+HuiAgent 从工作区、Git 仓库根目录以及当前工具实际访问的子目录加载 `AGENTS.md`；更接近目标文件的规则优先，但不得覆盖系统安全策略和用户明确指令。
 
 扩展能力工具按工作区和当前设置动态加载：
 
@@ -287,7 +316,7 @@ Model: deepseek-chat
 
 ### 图像、终端与 Git
 
-- `read_image` 支持 PNG、JPEG、WebP 和 GIF，把缩放后的图片作为多模态附件返回；单个文件上限 20 MiB。
+- `read_image` 支持 PNG、JPEG、WebP 和 GIF，把缩放后的图片作为多模态附件返回；单个文件上限 20 MiB。近似全黑或纯色的图片会附带质量警告，提示模型不要继续微调裁剪坐标。
 - `generate_image` 使用“设置 → 能力 → 图像生成”中配置的 OpenAI 兼容 Base URL、模型和密钥。密钥加密保存，生成操作按会话权限审批并可能产生接口费用。
 - 终端优先使用 `node-pty`。如果当前 Electron ABI 无法加载原生模块，会明确降级到管道模式；两种模式都支持后台任务、增量读取输出和终止。
 - 终端和后台任务在应用退出时终止，运行记录可在能力页查看；应用不会在退出后继续托管任务。

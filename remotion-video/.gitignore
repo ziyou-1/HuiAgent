@@ -1,0 +1,10 @@
+node_modules/
+models/
+certs/
+out/
+assets/voice.wav
+assets/clip-*.wav
+assets/frame-*.jpg
+transcript.json
+probe.json
+public/render-jobs/

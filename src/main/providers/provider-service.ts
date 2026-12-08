@@ -1,4 +1,4 @@
-import { APICallError, generateText, type LanguageModel } from 'ai'
+import { APICallError, RetryError, generateText, type LanguageModel } from 'ai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import type {
   MagpieDiscovery,
@@ -19,6 +19,100 @@ import {
 } from './magpie'
 
 const TEST_TIMEOUT_MS = 25_000
+const ERROR_DETAIL_LIMIT = 600
+
+function truncateErrorDetail(value: string): string {
+  const text = value.replace(/\s+/g, ' ').trim()
+  if (!text) return ''
+  return text.length > ERROR_DETAIL_LIMIT
+    ? `${text.slice(0, ERROR_DETAIL_LIMIT)}…`
+    : text
+}
+
+function messageFromErrorPayload(value: unknown, depth = 0): string {
+  if (depth > 4 || value == null) return ''
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const message = messageFromErrorPayload(item, depth + 1)
+      if (message) return message
+    }
+    return ''
+  }
+  if (typeof value !== 'object') return ''
+  const record = value as Record<string, unknown>
+  for (const key of ['message', 'detail', 'error_description', 'reason', 'error']) {
+    const message = messageFromErrorPayload(record[key], depth + 1)
+    if (message) return message
+  }
+  return ''
+}
+
+function apiErrorDetail(error: APICallError): string {
+  const fromData = messageFromErrorPayload(error.data)
+  if (fromData) return truncateErrorDetail(fromData)
+
+  const body = error.responseBody?.trim()
+  if (body) {
+    try {
+      const fromBody = messageFromErrorPayload(JSON.parse(body))
+      if (fromBody) return truncateErrorDetail(fromBody)
+    } catch {
+      // Plain-text error bodies are still useful to the user.
+    }
+    return truncateErrorDetail(body)
+  }
+  return truncateErrorDetail(error.message)
+}
+
+function findApiCallError(error: unknown, depth = 0): APICallError | null {
+  if (error instanceof APICallError) return error
+  if (depth > 4 || error == null) return null
+  if (error instanceof RetryError) {
+    for (const item of [...error.errors].reverse()) {
+      const found = findApiCallError(item, depth + 1)
+      if (found) return found
+    }
+    return findApiCallError(error.lastError, depth + 1)
+  }
+  if (error instanceof Error) {
+    return findApiCallError(error.cause, depth + 1)
+  }
+  if (typeof error !== 'object') return null
+  const record = error as Record<string, unknown>
+  for (const key of ['lastError', 'error', 'cause']) {
+    const found = findApiCallError(record[key], depth + 1)
+    if (found) return found
+  }
+  return null
+}
+
+function retryAttempts(error: unknown): string {
+  if (!(error instanceof RetryError)) return ''
+  const attempts = error.errors.length || 1
+  return attempts > 1 ? `已尝试 ${attempts} 次` : ''
+}
+
+function sentence(value: string): string {
+  return /[。.!?！？]$/.test(value) ? value : `${value}。`
+}
+
+function providerErrorText(
+  kind: string,
+  error: APICallError,
+  hint: string,
+  sourceError: unknown
+): string {
+  const metadata = [
+    error.statusCode ? `HTTP ${error.statusCode}` : '',
+    retryAttempts(sourceError)
+  ]
+    .filter(Boolean)
+    .join('，')
+  const detail = apiErrorDetail(error)
+  const head = metadata ? `${kind}（${metadata}）` : kind
+  return `${sentence(detail ? `${head}：${detail}` : head)}${hint ? ` ${hint}` : ''}`
+}
 
 function normalizeBaseUrl(value: string): string {
   const trimmed = value.trim().replace(/\/+$/, '')
@@ -35,13 +129,59 @@ function normalizeBaseUrl(value: string): string {
 }
 
 export function describeProviderError(error: unknown): string {
-  if (error instanceof APICallError) {
-    const status = error.statusCode
-    if (status === 401 || status === 403) return 'API Key 无效或没有访问权限'
-    if (status === 404) return '接口或模型不存在，请检查 Base URL 和模型名称'
-    if (status === 429) return '请求过于频繁或额度不足，请稍后再试'
-    if (status && status >= 500) return `模型服务暂时不可用（HTTP ${status}）`
-    return error.message
+  const apiError = findApiCallError(error)
+  if (apiError) {
+    const status = apiError.statusCode
+    if (status === 401 || status === 403) {
+      return providerErrorText(
+        'API Key 无效或没有访问权限',
+        apiError,
+        '请检查模型配置中的 API Key。',
+        error
+      )
+    }
+    if (status === 404) {
+      return providerErrorText(
+        '接口或模型不存在',
+        apiError,
+        '请检查 Base URL 和模型名称。',
+        error
+      )
+    }
+    if (status === 429) {
+      return providerErrorText(
+        '模型额度已用尽或请求过于频繁',
+        apiError,
+        '请等待额度恢复，或切换到其他模型后重试。',
+        error
+      )
+    }
+    if (status && status >= 500) {
+      return providerErrorText(
+        '模型服务暂时不可用',
+        apiError,
+        '请稍后重试，或切换到其他模型。',
+        error
+      )
+    }
+    return providerErrorText(
+      '模型请求失败',
+      apiError,
+      '请检查模型参数后重试。',
+      error
+    )
+  }
+  if (error instanceof RetryError) {
+    const last = error.lastError
+    const detail = truncateErrorDetail(
+      last instanceof Error ? last.message : String(last)
+    )
+    const attempts = retryAttempts(error)
+    return sentence(
+      `模型请求失败${attempts ? `（${attempts}）` : ''}${
+        detail ? `：${detail}` : ''
+      }`
+    )
   }
   if (error instanceof Error) {
     if (error.name === 'AbortError') return '请求已取消或超时'
@@ -173,16 +313,32 @@ export class ProviderService {
     return provider
   }
 
+  private resolveModelId(
+    provider: ProviderRecord,
+    requestedModel?: string | null
+  ): string {
+    const requested = requestedModel?.trim()
+    return requested &&
+      (provider.models.length === 0 ||
+        provider.models.some((item) => item.id === requested))
+      ? requested
+      : provider.model
+  }
+
   getModel(record?: ProviderRecord, requestedModel?: string | null): LanguageModel {
     const provider = record ?? this.getDefaultRecord()
     const apiKey = this.secrets.decrypt(provider.apiKeyEncrypted)
-    const requested = requestedModel?.trim()
-    const model =
-      requested &&
-      (provider.models.length === 0 || provider.models.some((item) => item.id === requested))
-        ? requested
-        : provider.model
+    const model = this.resolveModelId(provider, requestedModel)
     return this.createClient(`huiagent-${provider.id}`, provider.baseUrl, apiKey)(model)
+  }
+
+  getModelMaxOutputTokens(
+    record?: ProviderRecord,
+    requestedModel?: string | null
+  ): number | undefined {
+    const provider = record ?? this.getDefaultRecord()
+    const model = this.resolveModelId(provider, requestedModel)
+    return provider.models.find((item) => item.id === model)?.maxOutputTokens
   }
 
   async test(draft: ProviderDraft): Promise<{ ok: boolean; message: string }> {

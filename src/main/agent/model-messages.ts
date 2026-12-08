@@ -246,7 +246,7 @@ export async function toModelMessages(
               type: 'content',
               value: [
                 { type: 'text', text },
-                ...images.slice(-2).map((attachment) => ({
+                ...(part.toolName === 'video_read_subtitle_frames' ? images : images.slice(-2)).map((attachment) => ({
                   type: 'file' as const,
                   mediaType: attachment.mimeType,
                   data: { type: 'data' as const, data: attachment.data }

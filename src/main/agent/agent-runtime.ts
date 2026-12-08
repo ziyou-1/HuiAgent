@@ -29,6 +29,8 @@ import type {
 } from '@shared/contracts'
 import {
   DEFAULT_SESSION_TITLE,
+  MAX_AGENT_MODEL_STEPS,
+  MAX_AGENT_RUN_MS,
   MAX_PROMPT_SUMMARY_CHARS,
   SUMMARY_KEEP_MESSAGES,
   SUMMARY_TRIGGER_MESSAGES
@@ -68,7 +70,7 @@ import {
 } from './context-builder'
 import { messageToPromptText } from './model-messages'
 import { toolNeedsApproval } from './permission-policy'
-import { normalizeToolInput } from './tool-input'
+import { normalizeToolInput, toolInputProblem } from './tool-input'
 import { isToolAllowedInPlanMode } from './plan-mode'
 import { isToolAllowed, toToolOption, toolAccessKey } from './tool-access'
 import {
@@ -79,6 +81,7 @@ import type { WebService } from '../web/web-service'
 import type { VideoRuntime } from '../video/video-runtime'
 import { CUT_AGENT_NAME } from '../video/tool-keys'
 import type { TrendlumeRuntime } from '../trendlume/trendlume-runtime'
+import { getVideoStudioTools } from '../video-studio/tools'
 import {
   VIDEO_CREATOR_AGENT_NAME,
   VIDEO_CREATOR_VOICE_GUIDANCE
@@ -87,6 +90,7 @@ import {
 const COMPUTER_GRANT_IDLE_MS = 5 * 60_000
 const COMPUTER_GRANT_MAX_MS = 15 * 60_000
 const SUMMARY_TOKEN_TRIGGER = 30_000
+const RUN_SUMMARY_INTERVAL_STEPS = 20
 
 const GUI_COMMAND_PATTERN =
   /\b(SendKeys|mouse_event|SetCursorPos|SetForegroundWindow|CopyFromScreen|UIAutomation|pyautogui|AutoIt|nircmd)\b|Add-Type[\s\S]{0,400}user32/i
@@ -105,6 +109,7 @@ interface ActiveRun {
   controller: AbortController
   loopGuard: ToolLoopGuard
   delegationCount: number
+  taskMessage?: ChatMessage
 }
 
 interface ComputerTaskGrant {
@@ -137,6 +142,7 @@ interface AgentExecutionConfig {
   videoProfile: CutOutputProfileSettings | null
   trendlumeProfile: TrendlumeGenerationProfile | null
   model: ReturnType<ProviderService['getModel']>
+  maxOutputTokens?: number
 }
 
 type ChatEventPayload =
@@ -277,7 +283,8 @@ export class AgentRuntime {
       isDelegated: false,
       controller: new AbortController(),
       loopGuard: new ToolLoopGuard(),
-      delegationCount: 0
+      delegationCount: 0,
+      taskMessage: userMessage
     }
     this.activeRuns.set(runId, run)
     this.runGuards.set(runId, {
@@ -516,7 +523,14 @@ export class AgentRuntime {
       ...this.git.getTools(workspacePath ?? null, 'ask'),
       ...getComputerTools(this.computer, ''),
       ...this.video.getTools(workspacePath, '__tool_catalog__'),
-      ...this.trendlume.getTools(workspacePath, '__tool_catalog__')
+      ...this.trendlume.getTools(workspacePath, '__tool_catalog__'),
+      ...getVideoStudioTools({
+        workspacePath,
+        previewDir: this.video.previewDir,
+        remotionProjectRoot: this.video.manager.getSettings().remotionProjectRoot,
+        reviewDir: this.trendlume.reviewDir,
+        trendlumeOutputDir: this.trendlume.getSettings().outputWorkspace
+      })
     ]
     const seen = new Set<string>()
     return specs
@@ -594,7 +608,11 @@ export class AgentRuntime {
     try {
       await this.execute(run, text, execution)
       this.db.touchSession(run.sessionId)
-      await this.maybeSummarize(run.sessionId, execution.model)
+      await this.maybeSummarize(
+        run.sessionId,
+        execution.model,
+        run.controller.signal
+      )
       this.db.finishSessionRun(run.sessionId, 'completed')
       this.emitRun(run, { type: 'run-complete' })
     } catch (error) {
@@ -625,10 +643,21 @@ export class AgentRuntime {
     if (!session) throw new Error('会话不存在')
 
     let step = 0
+    const runStartedAt = Date.now()
     while (true) {
       step += 1
       if (run.controller.signal.aborted) {
         throw new DOMException('Aborted', 'AbortError')
+      }
+      if (step > MAX_AGENT_MODEL_STEPS) {
+        throw new Error(
+          `单次运行已超过 ${MAX_AGENT_MODEL_STEPS} 个模型步骤的安全熔断阈值。任务可能仍在循环或范围过大；请缩小任务、补充明确阶段目标后重新开始。`
+        )
+      }
+      if (Date.now() - runStartedAt > MAX_AGENT_RUN_MS) {
+        throw new Error(
+          `单次运行已超过 ${Math.round(MAX_AGENT_RUN_MS / 60_000)} 分钟的安全熔断阈值。请检查任务是否停滞，缩小范围后重新开始。`
+        )
       }
       this.db.updateSessionRunProgress(run.sessionId, step)
       this.emitRun(run, {
@@ -642,7 +671,8 @@ export class AgentRuntime {
         isRoot: run.isRoot,
         isDelegated: run.isDelegated,
         canDelegate: execution.canDelegate,
-        ownerAgentId: execution.ownerAgentId
+        ownerAgentId: execution.ownerAgentId,
+        activeTask: run.taskMessage
       }
       const context = await this.contextBuilder.build(
         run.sessionId,
@@ -661,7 +691,7 @@ export class AgentRuntime {
         messages: context.messages,
         tools: Object.keys(aiTools).length > 0 ? aiTools : undefined,
         temperature: session.computerTarget === 'host' ? 0.2 : 0.4,
-        maxOutputTokens: 8_192,
+        maxOutputTokens: execution.maxOutputTokens,
         maxRetries: 1,
         abortSignal: run.controller.signal
       })
@@ -689,6 +719,7 @@ export class AgentRuntime {
         if (part.type === 'tool-call') {
           const spec = toolMap.get(part.toolName)
           const input = normalizeToolInput(part.input)
+          const inputProblem = toolInputProblem(input)
           const toolPart: ToolPart = {
             type: 'tool',
             toolCallId: part.toolCallId,
@@ -697,7 +728,7 @@ export class AgentRuntime {
             source: spec?.source ?? 'local',
             risk: spec?.risk ?? 'read',
             input,
-            summary: spec?.describeInput?.(input),
+            summary: inputProblem ? undefined : spec?.describeInput?.(input),
             target: spec?.target,
             status: 'pending'
           }
@@ -736,6 +767,17 @@ export class AgentRuntime {
         if (!spec) {
           toolPart.status = 'error'
           toolPart.error = '模型调用了不存在的工具'
+          this.db.updateMessage(message)
+          this.emitRun(run, {
+            type: 'message-update',
+            message: structuredClone(message)
+          })
+          continue
+        }
+        const inputProblem = toolInputProblem(toolPart.input)
+        if (inputProblem) {
+          toolPart.status = 'error'
+          toolPart.error = inputProblem
           this.db.updateMessage(message)
           this.emitRun(run, {
             type: 'message-update',
@@ -900,18 +942,32 @@ export class AgentRuntime {
         })
         this.enforceToolLoopGuard(run, toolPart)
       }
+      if (step % RUN_SUMMARY_INTERVAL_STEPS === 0) {
+        await this.maybeSummarize(
+          run.sessionId,
+          execution.model,
+          run.controller.signal
+        )
+      }
     }
   }
 
   private enforceToolLoopGuard(run: ActiveRun, toolPart: ToolPart): void {
-    const repeats = run.loopGuard.record({
+    const detection = run.loopGuard.record({
       toolName: toolPart.toolName,
       input: toolPart.input,
       status: toolPart.status,
+      risk: toolPart.risk,
       output: toolPart.output,
-      error: toolPart.error
+      error: toolPart.error,
+      attachments: toolPart.attachments
     })
-    if (repeats < REPEATED_TOOL_CALL_LIMIT) return
+    if (!detection) return
+    if (detection.kind === 'unchanged-result') {
+      throw new Error(
+        `检测到 ${detection.repeats} 次无进展的工具结果（${toolPart.displayName}）：输入文件名或坐标在变化，但返回内容没有变化。任务已熔断，请换一种验证方式或先向用户报告失败。`
+      )
+    }
     throw new Error(
       `检测到连续 ${REPEATED_TOOL_CALL_LIMIT} 次完全相同的工具调用（${toolPart.displayName}），参数和结果均未变化。任务已停止，请调整执行方式后重试。`
     )
@@ -1095,6 +1151,7 @@ export class AgentRuntime {
     if (session.agentProfileId) {
       const profile = this.agentProfiles.getEnabled(session.agentProfileId)
       const provider = this.providers.getRecordById(profile.providerId)
+      const modelId = session.model ?? profile.model
       return {
         agentProfileId: profile.id,
         agentName: profile.name,
@@ -1112,9 +1169,10 @@ export class AgentRuntime {
         planMode: session.planMode,
         videoProfile: session.videoProfile ?? profile.videoProfile ?? null,
         trendlumeProfile: session.trendlumeProfile,
-        model: this.providers.getModel(
+        model: this.providers.getModel(provider, modelId),
+        maxOutputTokens: this.providers.getModelMaxOutputTokens(
           provider,
-          session.model ?? profile.model
+          modelId
         )
       }
     }
@@ -1137,7 +1195,11 @@ export class AgentRuntime {
       planMode: session.planMode,
       videoProfile: null,
       trendlumeProfile: null,
-      model: this.providers.getModel(provider, session.model)
+      model: this.providers.getModel(provider, session.model),
+      maxOutputTokens: this.providers.getModelMaxOutputTokens(
+        provider,
+        session.model
+      )
     }
   }
 
@@ -1189,6 +1251,32 @@ export class AgentRuntime {
           () =>
             this.db.getSession(run.sessionId)?.trendlumeProfile ?? null
         )
+      )
+      specs.push(
+        ...getVideoStudioTools({
+          workspacePath: execution.workspacePath,
+          previewDir: this.video.previewDir,
+          remotionProjectRoot: this.video.manager.getSettings().remotionProjectRoot,
+          reviewDir: this.trendlume.reviewDir,
+          trendlumeOutputDir: this.trendlume.getSettings().outputWorkspace,
+          resolveAttachment: async (attachmentId) => {
+            let lastError: unknown
+            let candidateId: string | null = run.sessionId
+            const visited = new Set<string>()
+            while (candidateId && !visited.has(candidateId)) {
+              visited.add(candidateId)
+              try {
+                const stored = await this.attachments.resolveStored(candidateId, attachmentId)
+                if (stored.attachment.kind !== 'video') throw new Error('附件必须是视频')
+                return stored.path
+              } catch (error) {
+                lastError = error
+              }
+              candidateId = this.db.getSession(candidateId)?.parentSessionId ?? null
+            }
+            throw lastError instanceof Error ? lastError : new Error('当前会话及父会话中找不到视频附件')
+          }
+        })
       )
     }
     const permissionFiltered =
@@ -1366,6 +1454,7 @@ export class AgentRuntime {
     const userMessage = this.db.addMessage(childSession.id, 'user', [
       { type: 'text', text: brief }
     ])
+    childRun.taskMessage = userMessage
     this.db.startSessionRun(childSession.id)
     this.emitRun(childRun, {
       type: 'run-start',
@@ -1375,7 +1464,11 @@ export class AgentRuntime {
     try {
       const finalText = await this.execute(childRun, brief, execution)
       this.db.touchSession(childSession.id)
-      await this.maybeSummarize(childSession.id, execution.model)
+      await this.maybeSummarize(
+        childSession.id,
+        execution.model,
+        childRun.controller.signal
+      )
       this.db.finishSessionRun(childSession.id, 'completed')
       this.emitRun(childRun, { type: 'run-complete' })
       return finalText.trim() || '子 Agent 已完成，但没有返回文本。'
@@ -1557,15 +1650,17 @@ export class AgentRuntime {
 
   private async maybeSummarize(
     sessionId: string,
-    model: ReturnType<ProviderService['getModel']>
+    model: ReturnType<ProviderService['getModel']>,
+    signal?: AbortSignal
   ): Promise<void> {
-    await this.summarizeSession(sessionId, model, false)
+    await this.summarizeSession(sessionId, model, false, signal)
   }
 
   private async summarizeSession(
     sessionId: string,
     model: ReturnType<ProviderService['getModel']>,
-    force: boolean
+    force: boolean,
+    signal?: AbortSignal
   ): Promise<void> {
     try {
       const session = this.db.getSession(sessionId)
@@ -1612,7 +1707,8 @@ export class AgentRuntime {
         prompt: `已有摘要：\n${session.summary || '（无）'}\n\n需要合并的旧对话：\n${transcript}\n\n请输出更新后的中文摘要，控制在 800 字以内。`,
         temperature: 0.1,
         maxOutputTokens: 700,
-        maxRetries: 1
+        maxRetries: 1,
+        abortSignal: signal
       })
       const summary = summaryResult.text
         .trim()

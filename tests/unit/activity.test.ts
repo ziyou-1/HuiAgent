@@ -6,6 +6,7 @@ import {
   collectPendingQuestions,
   groupActivityParts,
   groupConversationTurns,
+  hasVisibleAssistantContent,
   isTerminalVideoJob,
   isRichToolPart,
   selectVideoJobCards,
@@ -80,6 +81,48 @@ function videoPart(
 }
 
 describe('conversation activity grouping', () => {
+  it('skips assistant messages that only contain duplicate tool polling', () => {
+    const options = {
+      selectedVideoJobCallIds: new Set<string>(),
+      activityRendered: false
+    }
+    const toolOnly = message('assistant-tool', 'assistant', [
+      tool('call-1')
+    ])
+    const textOnly = message('assistant-text', 'assistant', [
+      { type: 'text', text: '进度 45%' }
+    ])
+    const blankText = message('assistant-blank', 'assistant', [
+      { type: 'text', text: '   ' }
+    ])
+
+    expect(hasVisibleAssistantContent(toolOnly, options)).toBe(true)
+    expect(
+      hasVisibleAssistantContent(toolOnly, {
+        ...options,
+        activityRendered: true
+      })
+    ).toBe(false)
+    expect(hasVisibleAssistantContent(textOnly, options)).toBe(true)
+    expect(hasVisibleAssistantContent(blankText, options)).toBe(false)
+  })
+
+  it('only shows the selected video job card message', () => {
+    const selected = message('assistant-video-selected', 'assistant', [
+      videoPart('call-selected', 'RUNNING', 45, 'job-1')
+    ])
+    const duplicate = message('assistant-video-duplicate', 'assistant', [
+      videoPart('call-duplicate', 'RUNNING', 45, 'job-1')
+    ])
+    const options = {
+      selectedVideoJobCallIds: new Set(['call-selected']),
+      activityRendered: false
+    }
+
+    expect(hasVisibleAssistantContent(selected, options)).toBe(true)
+    expect(hasVisibleAssistantContent(duplicate, options)).toBe(false)
+  })
+
   it('groups assistant messages under the latest user turn', () => {
     const turns = groupConversationTurns([
       message('user-1', 'user', [

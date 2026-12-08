@@ -697,6 +697,7 @@ export function registerIpc(services: IpcServices): void {
     (_event, settings: VideoServiceSettings) => video.manager.saveSettings(settings)
   )
   ipcMain.handle('video:voices', () => video.client.listVoices())
+  ipcMain.handle('video:workflows', () => video.client.listWorkflows())
   ipcMain.handle('video:status', () => video.manager.status())
   ipcMain.handle('video:test', () => video.manager.test())
   ipcMain.handle('video:start', () => video.manager.start())

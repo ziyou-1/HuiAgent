@@ -19,7 +19,11 @@ import { applyPatch, parsePatch, patchFilePaths } from './apply-patch'
 
 function inputObject(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new Error('工具参数必须是对象')
+    throw new Error(
+      typeof input === 'string'
+        ? '工具参数 JSON 不完整或无效，通常表示单次输出被截断。请改用 apply_patch 分多次小补丁完成。'
+        : '工具参数必须是对象'
+    )
   }
   return input as Record<string, unknown>
 }
@@ -448,9 +452,9 @@ export function getLocalTools(
     },
     {
       name: 'write_file',
-      displayName: '写入文件',
+      displayName: '创建新文件',
       description:
-        '创建或覆盖 UTF-8 文本文件并自动创建父目录。工作区外写入仅在获得本次批准或完全访问模式下可用。',
+        '创建全新的 UTF-8 文本文件并自动创建父目录。已有文件不能覆盖；修改现有文件必须使用 apply_patch。工作区外写入仅在获得本次批准或完全访问模式下可用。',
       source: 'local',
       risk: 'write',
       approval: 'dynamic',
@@ -473,6 +477,12 @@ export function getLocalTools(
           throw new Error('写入内容超过 1 MB')
         }
         const target = (await resolvePath(args, 'path', true, context)).target
+        const existing = await stat(target).catch(() => null)
+        if (existing) {
+          throw new Error(
+            `目标文件已存在：${requested}。请使用 apply_patch 做最小修改，不要整文件覆盖。`
+          )
+        }
         await mkdir(dirname(target), { recursive: true })
         await writeFile(target, content, 'utf8')
         return `已写入 ${requested}（${Buffer.byteLength(content, 'utf8')} 字节）`

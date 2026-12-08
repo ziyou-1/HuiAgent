@@ -144,7 +144,13 @@ describe('HuiDatabase', () => {
         model: 'deepseek/deepseek-flash',
         isDefault: true,
         models: [
-          { id: 'deepseek/deepseek-flash', name: 'DeepSeek Flash', owner: 'deepseek' },
+          {
+            id: 'deepseek/deepseek-flash',
+            name: 'DeepSeek Flash',
+            owner: 'deepseek',
+            maxOutputTokens: 32768,
+            reasoning: true
+          },
           { id: 'group/free-first', name: 'free-first', owner: 'zen' }
         ]
       },
@@ -153,6 +159,10 @@ describe('HuiDatabase', () => {
     const session = db.createSession()
 
     expect(provider.models).toHaveLength(2)
+    expect(provider.models[0]).toMatchObject({
+      maxOutputTokens: 32768,
+      reasoning: true
+    })
     expect(session.model).toBeNull()
     expect(session.workspacePath).toBeNull()
     expect(session.videoProfile).toBeNull()

@@ -67,9 +67,9 @@ const groups: Array<{ title: string; items: CapabilityItem[] }> = [
       {
         id: 'write',
         title: '写 / 改文件',
-        summary: '整文件写入与精确多文件补丁',
+        summary: '新建文件与 Codex 式精确补丁编辑',
         detail:
-          '内置 write_file 和 apply_patch；补丁上下文必须精确匹配，适合修改现有代码而不整文件覆盖。',
+          '内置 write_file 和 apply_patch；write_file 只创建新文件，修改现有文件必须使用上下文精确匹配的 apply_patch。',
         state: 'builtin',
         target: 'workspace'
       },

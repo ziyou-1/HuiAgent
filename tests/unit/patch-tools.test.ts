@@ -123,6 +123,26 @@ describe('apply_patch tool', () => {
   })
 })
 
+describe('write_file tool', () => {
+  it('creates a new file but refuses to overwrite an existing file', async () => {
+    const root = await makeWorkspace()
+    const tool = getLocalTools(root, 'ask').find(
+      (item) => item.name === 'write_file'
+    )
+    if (!tool) throw new Error('write_file unavailable')
+
+    await expect(
+      tool.execute({ path: 'notes.txt', content: 'first\n' })
+    ).resolves.toContain('已写入 notes.txt')
+    expect(await readFile(join(root, 'notes.txt'), 'utf8')).toBe('first\n')
+
+    await expect(
+      tool.execute({ path: 'notes.txt', content: 'replacement\n' })
+    ).rejects.toThrow('请使用 apply_patch')
+    expect(await readFile(join(root, 'notes.txt'), 'utf8')).toBe('first\n')
+  })
+})
+
 describe('todo_write tool', () => {
   it('is available without a workspace and validates status updates', async () => {
     const tool = getLocalTools(null, 'ask').find(

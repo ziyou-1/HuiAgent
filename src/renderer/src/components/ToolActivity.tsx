@@ -15,9 +15,12 @@ import {
   Wrench,
   X
 } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import type { ToolPart } from '@shared/contracts'
 import {
+  formatDuration,
   groupActivityParts,
+  summarizeActivity,
   type ActivityGroup
 } from '@shared/activity'
 import { formatJson } from '../lib/format'
@@ -215,18 +218,95 @@ function ActivityGroupView({
   )
 }
 
+function runDuration(
+  startedAt: string | null | undefined,
+  finishedAt: string | null | undefined,
+  active: boolean,
+  now: number
+): string {
+  if (!startedAt) return ''
+  const started = Date.parse(startedAt)
+  if (!Number.isFinite(started)) return ''
+  const finished = finishedAt ? Date.parse(finishedAt) : Number.NaN
+  const ended = active ? now : finished
+  if (!Number.isFinite(ended)) return ''
+  return formatDuration(ended - started)
+}
+
+function activityStatusLabel(status: ToolPart['status']): string {
+  if (status === 'running') return '执行中'
+  if (status === 'pending') return '等待中'
+  if (status === 'error') return '有失败'
+  if (status === 'denied' || status === 'cancelled') return '已停止'
+  return '已完成'
+}
+
 export function ToolActivity({
-  parts
+  parts,
+  active = false,
+  startedAt,
+  finishedAt,
+  showSummary = true
 }: {
   parts: ToolPart[]
+  active?: boolean
+  startedAt?: string | null
+  finishedAt?: string | null
+  showSummary?: boolean
 }): React.JSX.Element | null {
+  const [expanded, setExpanded] = useState(active)
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    setExpanded(active)
+  }, [active])
+
+  useEffect(() => {
+    if (!active) {
+      setNow(Date.now())
+      return
+    }
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [active])
+
   if (parts.length === 0) return null
   const groups = groupActivityParts(parts)
+  const summary = summarizeActivity(parts)
+  const duration = runDuration(startedAt, finishedAt, active, now)
+  const content = groups.map((group) => (
+    <ActivityGroupView key={group.key} group={group} />
+  ))
+
+  if (!showSummary) {
+    return <div className="tool-activity">{content}</div>
+  }
+
   return (
-    <div className="tool-activity">
-      {groups.map((group) => (
-        <ActivityGroupView key={group.key} group={group} />
-      ))}
-    </div>
+    <details
+      className={`tool-activity tool-activity-${summary.status}`}
+      open={expanded}
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary className="activity-summary" aria-expanded={expanded}>
+        <span className="activity-summary-icon">
+          <ActivityStatusIcon status={summary.status} />
+        </span>
+        <span className="activity-summary-text">
+          <strong>执行过程</strong>
+          {duration && (
+            <span className="activity-summary-duration">
+              {active ? '已用时' : '用时'} {duration}
+            </span>
+          )}
+        </span>
+        <span className="activity-summary-count">{parts.length} 项</span>
+        <span className="activity-summary-status">
+          {activityStatusLabel(summary.status)}
+        </span>
+        <ChevronDown size={14} className="activity-summary-chevron" />
+      </summary>
+      <div className="activity-summary-body">{content}</div>
+    </details>
   )
 }

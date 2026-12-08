@@ -19,7 +19,7 @@ export function SessionStatusBadge({
   const detail =
     session.runError ??
     (session.runStatus === 'running'
-      ? `当前任务已执行到第 ${session.runStep} 步，任务不设固定步数上限`
+      ? `当前任务已执行到第 ${session.runStep} 步；服务端会检测重复无进展，并在超长运行时熔断`
       : '当前会话的任务状态')
   return (
     <span

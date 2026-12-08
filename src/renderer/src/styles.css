@@ -1405,14 +1405,23 @@ button.meta-chip {
 }
 
 .tool-activity {
-  margin: 6px 0;
-  border: 0;
-  background: transparent;
-  overflow: visible;
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--panel-2) 62%, transparent);
+  overflow: hidden;
+}
+
+.tool-activity[open] {
+  background: color-mix(in srgb, var(--panel-2) 78%, transparent);
+}
+
+.tool-activity > .activity-summary {
+  border-radius: 0;
 }
 
 .tool-activity-error {
-  border-color: transparent;
+  border-color: color-mix(in srgb, var(--red) 28%, var(--border));
 }
 
 .activity-group {
@@ -1526,13 +1535,15 @@ button.meta-chip {
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 34px;
-  padding: 6px 8px;
+  min-height: 38px;
+  padding: 7px 10px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 10px;
   background: transparent;
   color: var(--muted);
+  list-style: none;
   text-align: left;
+  cursor: pointer;
 }
 
 .activity-summary:hover {
@@ -1543,6 +1554,15 @@ button.meta-chip {
 .activity-summary:focus-visible {
   outline: 2px solid rgba(91, 147, 255, 0.55);
   outline-offset: -2px;
+}
+
+.activity-summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-activity[open] > .activity-summary {
+  border-bottom: 1px solid var(--border);
+  border-radius: 10px 10px 0 0;
 }
 
 .activity-summary-icon {
@@ -1574,13 +1594,28 @@ button.meta-chip {
 }
 
 .activity-summary-text {
+  display: flex;
   flex: 1;
+  align-items: baseline;
+  gap: 8px;
   min-width: 0;
   overflow: hidden;
   font-size: 11.5px;
   font-weight: 560;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.activity-summary-text strong {
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-weight: 620;
+}
+
+.activity-summary-duration {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .activity-summary-count {
@@ -1590,14 +1625,45 @@ button.meta-chip {
   font-variant-numeric: tabular-nums;
 }
 
+.activity-summary-status {
+  flex: 0 0 auto;
+  color: var(--muted-2);
+  font-size: 9.5px;
+}
+
+.tool-activity-running .activity-summary-status {
+  color: var(--blue);
+}
+
+.tool-activity-pending .activity-summary-status {
+  color: var(--amber);
+}
+
+.tool-activity-error .activity-summary-status,
+.tool-activity-denied .activity-summary-status {
+  color: var(--red);
+}
+
+.tool-activity-completed .activity-summary-status {
+  color: var(--green);
+}
+
 .activity-summary-chevron {
   flex: 0 0 auto;
   color: var(--muted-2);
   transition: transform 160ms ease;
 }
 
-.activity-summary-chevron.expanded {
+.tool-activity[open] .activity-summary-chevron {
   transform: rotate(180deg);
+}
+
+.activity-summary-body {
+  padding: 5px 8px 7px 12px;
+}
+
+.activity-summary-body > .activity-group:first-child {
+  border-top: 0;
 }
 
 .activity-list {
@@ -5451,9 +5517,21 @@ button.meta-chip {
 
 .tool-policy-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.tool-policy-copy {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+}
+
+.tool-policy-head .button {
+  flex: 0 0 auto;
 }
 
 .tool-policy-head span {
@@ -5659,6 +5737,29 @@ button.meta-chip {
 .task-run-banner span {
   color: var(--muted);
   line-height: 1.5;
+}
+
+.task-run-banner.docked {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(229, 180, 84, 0.28);
+  border-radius: 10px;
+  background: var(--amber-soft);
+}
+
+.task-run-banner.docked.error {
+  border-color: rgba(255, 107, 102, 0.26);
+}
+
+.task-run-banner.docked span {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.task-run-banner.docked > div {
+  max-height: 140px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .target-chip {

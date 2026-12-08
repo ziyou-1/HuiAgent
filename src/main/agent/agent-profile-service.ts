@@ -111,7 +111,17 @@ export class AgentProfileService {
       LEGACY_CUT_AGENT_SYSTEM_PROMPTS.includes(
         profile.systemPrompt as (typeof LEGACY_CUT_AGENT_SYSTEM_PROMPTS)[number]
       ) || isLegacyCutAgentPrompt(profile.systemPrompt)
-    if (!legacyPrompt && profile.videoProfile && profile.workspacePath) {
+    const allowedTools = legacyPrompt
+      ? [...CUT_AGENT_BASE_TOOL_KEYS]
+      : [...profile.allowedTools, ...['cut_list_workflows', 'remotion_render'].filter(
+          (key) => !profile.allowedTools.includes(key)
+        )]
+    if (
+      !legacyPrompt &&
+      profile.videoProfile &&
+      profile.workspacePath &&
+      allowedTools.length === profile.allowedTools.length
+    ) {
       return profile
     }
     return this.db.saveAgentProfile(
@@ -120,9 +130,7 @@ export class AgentProfileService {
         systemPrompt: legacyPrompt ? CUT_AGENT_SYSTEM_PROMPT : profile.systemPrompt,
         workspacePath: profile.workspacePath ?? this.fallbackWorkspace?.trim() ?? null,
         videoProfile: profile.videoProfile ?? createDefaultCutOutputProfile(),
-        allowedTools: legacyPrompt
-          ? [...CUT_AGENT_BASE_TOOL_KEYS]
-          : profile.allowedTools
+        allowedTools
       },
       profile
     )
@@ -240,6 +248,7 @@ export class AgentProfileService {
         )
       }
     }
+    this.upgradeEditingTools(setupWarnings)
     const servers = new Map(mcpServers.map((server) => [server.id, server]))
     const agents = this.db
       .listAgentProfiles()
@@ -260,6 +269,32 @@ export class AgentProfileService {
         }
       })
     return { agents, setupWarnings }
+  }
+
+  private upgradeEditingTools(warnings: string[]): void {
+    for (const profile of this.db.listAgentProfiles()) {
+      if (
+        !profile.allowedTools.includes('write_file') ||
+        profile.allowedTools.includes('apply_patch')
+      ) {
+        continue
+      }
+      try {
+        this.db.saveAgentProfile(
+          {
+            ...profile,
+            allowedTools: [...profile.allowedTools, 'apply_patch']
+          },
+          profile
+        )
+      } catch (error) {
+        warnings.push(
+          `${profile.name}: 无法升级文件编辑工具（${
+            error instanceof Error ? error.message : String(error)
+          }）`
+        )
+      }
+    }
   }
 
   private inspectAgent(
@@ -370,7 +405,15 @@ export class AgentProfileService {
       const info = await stat(workspacePath).catch(() => null)
       if (!info?.isDirectory()) throw new Error('子 Agent 工作区不存在或不是目录')
     }
-    const allowedTools = [...new Set(draft.allowedTools.map((item) => item.trim()).filter(Boolean))]
+    const allowedTools = [
+      ...new Set(draft.allowedTools.map((item) => item.trim()).filter(Boolean))
+    ]
+    if (
+      allowedTools.includes('write_file') &&
+      !allowedTools.includes('apply_patch')
+    ) {
+      allowedTools.push('apply_patch')
+    }
     this.validateMcpToolReferences(allowedTools)
     const existing = draft.id ? this.db.getAgentProfile(draft.id) : null
     if (draft.id && !existing) throw new Error('子 Agent 不存在')

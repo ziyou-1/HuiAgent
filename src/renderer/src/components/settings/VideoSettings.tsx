@@ -63,6 +63,11 @@ export function VideoSettings(): React.JSX.Element {
     if (selected && settings) setSettings({ ...settings, projectRoot: selected })
   }
 
+  const chooseRemotionRoot = async (): Promise<void> => {
+    const selected = await window.hui.workspace.choose()
+    if (selected && settings) setSettings({ ...settings, remotionProjectRoot: selected })
+  }
+
   const chooseTrendlumeProject = async (): Promise<void> => {
     const selected = await window.hui.workspace.choose()
     if (selected && trendlume) {
@@ -121,6 +126,7 @@ export function VideoSettings(): React.JSX.Element {
           </div>
         </div>
       </div>
+
     )
   }
 
@@ -145,6 +151,18 @@ export function VideoSettings(): React.JSX.Element {
           <code>{settings.projectRoot}</code>
         </div>
         <button type="button" className="button subtle small" disabled={busy} onClick={() => void chooseRoot()}>
+          选择目录
+        </button>
+      </div>
+
+      <div className="workspace-panel selected">
+        <div className="workspace-icon"><FolderOpen size={26} /></div>
+        <div className="workspace-copy">
+          <strong>Remotion 工程目录</strong>
+          <code>{settings.remotionProjectRoot || 'D:\\Projects\\MyAgent\\remotion-video'}</code>
+          <small>使用入口：打开 CutAgent 对话，点击聊天框下方「口播画中画」，附上口播视频并发送。支持 1.25 倍速及右下角竖屏原片。</small>
+        </div>
+        <button type="button" className="button subtle small" disabled={busy} onClick={() => void chooseRemotionRoot()}>
           选择目录
         </button>
       </div>

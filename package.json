@@ -21,6 +21,7 @@
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3.0.98",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@tesseract.js-data/chi_sim": "^1.0.0",
     "ai": "^7.0.188",
     "cheerio": "^1.2.0",
     "js-yaml": "^4.3.2",
@@ -32,6 +33,7 @@
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
     "sharp": "^0.35.6",
+    "tesseract.js": "^7.0.0",
     "typescript-language-server": "^6.1.0",
     "zod": "^4.6.7"
   },

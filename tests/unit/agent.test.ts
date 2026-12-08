@@ -12,6 +12,28 @@ import { makeProviderToolName } from '../../src/main/mcp/mcp-manager'
 import type { ToolSpec } from '../../src/main/tools/types'
 
 describe('agent helpers', () => {
+  it('passes every timestamped subtitle frame to the model', async () => {
+    const message: ChatMessage = {
+      id: 'frames', sessionId: 'session', role: 'assistant', content: '',
+      createdAt: new Date().toISOString(),
+      parts: [{
+        type: 'tool', toolCallId: 'subtitle-call', toolName: 'video_read_subtitle_frames',
+        displayName: '读取原视频字幕画面', source: 'video', risk: 'read',
+        input: { attachmentId: 'source' }, status: 'completed',
+        output: JSON.stringify({ timestampsMs: [0, 1000, 2000, 3000] }),
+        attachments: [0, 1, 2, 3].map((index) => ({
+          type: 'image' as const, mimeType: 'image/jpeg' as const,
+          data: Buffer.from(`frame-${index}`).toString('base64'), width: 640, height: 200
+        }))
+      }]
+    }
+    const converted = await toModelMessages([message])
+    const toolResult = converted.find((entry) => entry.role === 'tool')
+    expect(JSON.stringify(toolResult)).toContain('timestampsMs')
+    expect((toolResult as { content: Array<{ output: { value: unknown[] } }> }).content[0]?.output.value)
+      .toHaveLength(5)
+  })
+
   it('converts assistant tool calls and results into AI SDK model messages', async () => {
     const message: ChatMessage = {
       id: 'a1',
@@ -359,7 +381,9 @@ describe('agent helpers', () => {
       workspacePath: null,
       session,
       memorySection: '',
-      canDelegate: true
+      canDelegate: true,
+      activeTaskText: '整理这个文档的要点',
+      activeAttachments: ['- 文档第 1 页（image，attachmentId=att-1）']
     }
     const root = buildSystemPrompt({ ...base, isRoot: true, isDelegated: false })
     const child = buildSystemPrompt({
@@ -382,10 +406,17 @@ describe('agent helpers', () => {
     expect(root).toContain('不得声称“上下文丢失”')
     expect(root).toContain('同一批电脑动作中')
     expect(root).toContain('执行策略（最高优先级）')
+    expect(root).toContain('文件编辑协议（Codex 风格）')
+    expect(root).toContain('修改现有文件必须使用 apply_patch')
+    expect(root).toContain('本次运行任务（固定上下文）')
+    expect(root).toContain('整理这个文档的要点')
+    expect(root).toContain('本次任务的原始附件')
+    expect(root).toContain('不要用临时目录中的聊天截图')
+    expect(root).toContain('连续 50 次相同读取结果')
     expect(child).toContain('你当前由 HuiAgent 根 Agent 委派')
     expect(child).not.toContain('可以调用 delegate_to_agent')
     expect(child).toContain('执行策略（最高优先级）')
-    expect(limited).toContain('自动失效')
-    expect(limited).toContain('不得以达到步数或调用次数为由停止')
+    expect(limited).toContain('死循环和失控保护')
+    expect(limited).toContain('不要仅因为执行步数较多就停止')
   })
 })

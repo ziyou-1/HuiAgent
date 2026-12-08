@@ -1,6 +1,7 @@
 import type { ChatMessage, MessagePart, Session } from '@shared/contracts'
 import {
   AGENT_EXECUTION_POLICY,
+  CODEX_EDITING_POLICY,
   MAX_PROMPT_SUMMARY_CHARS,
   SUMMARY_KEEP_MESSAGES
 } from '@shared/defaults'
@@ -35,7 +36,7 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars)}\n…[上下文已截断]`
 }
 
-function fitMessage(message: ChatMessage): ChatMessage {
+export function fitMessageForContext(message: ChatMessage): ChatMessage {
   const parts = message.parts.map((part): MessagePart => {
     if (part.type === 'text') {
       return { ...part, text: truncateText(part.text, 20_000) }
@@ -88,7 +89,7 @@ export function trimMessagesForContext(
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (!message) continue
-    const fitted = fitMessage(message)
+    const fitted = fitMessageForContext(message)
     const cost = Math.min(
       MAX_SINGLE_MESSAGE_TOKENS,
       estimateMessageTokens(fitted)
@@ -162,6 +163,8 @@ export function buildSystemPrompt(options: {
   canDelegate: boolean
   session: Session
   memorySection: string
+  activeTaskText?: string
+  activeAttachments?: string[]
   projectInstructions?: string
   skillSection?: string
   pluginSections?: string[]
@@ -175,11 +178,17 @@ export function buildSystemPrompt(options: {
     canDelegate,
     session,
     memorySection,
+    activeTaskText = '',
+    activeAttachments = [],
     projectInstructions = '',
     skillSection = '',
     pluginSections = []
   } = options
-  const parts = [systemPrompt.trim(), AGENT_EXECUTION_POLICY]
+  const parts = [
+    systemPrompt.trim(),
+    AGENT_EXECUTION_POLICY,
+    CODEX_EDITING_POLICY
+  ]
   if (projectInstructions) {
     parts.push(
       `## 项目指令（来自 AGENTS.md）
@@ -203,9 +212,25 @@ ${projectInstructions}
         : `- 请求批准：写文件、执行命令、联网、记忆写入和电脑动作都需要批准；访问工作区外路径也必须单独确认。`
   const summary = session.summary.trim().slice(0, MAX_PROMPT_SUMMARY_CHARS)
   if (summary) parts.push(`## 较早会话摘要\n${summary}`)
+  if (activeTaskText.trim()) {
+    parts.push(
+      `## 本次运行任务（固定上下文）
+${truncateText(activeTaskText.trim(), 12_000)}
+
+这段内容始终代表当前任务。即使最近消息轮换或被压缩，也不得忘记该目标。`
+    )
+  }
+  if (activeAttachments.length > 0) {
+    parts.push(
+      `## 本次任务的原始附件
+${activeAttachments.join('\n')}
+
+优先处理这些原始附件。不要用临时目录中的聊天截图、编辑器截图或相似文件名替代用户附件；找不到时先说明并请求用户确认。`
+    )
+  }
   parts.push(
     `## 工具使用
-- 修改现有代码或文本文件时，若工具列表提供 apply_patch，优先使用补丁而不是整文件覆盖；修改前先读取足够上下文，补丁不匹配时重新读取而不是猜测。
+- 文件修改遵循“文件编辑协议”：读取目标上下文，使用 apply_patch 做最小修改，再运行相关验证。
 - 多步骤、跨文件或耗时任务使用 todo_write 维护进度；开始、切换和完成步骤时及时更新，最终答复前把所有完成项标为 completed。
 - 信息缺失、存在互斥方案或必须由用户决定时，若工具列表提供 ask_user_question，应发起一个结构化问题并等待回答；不要一次提出多个问题，也不要用它代替工具审批。`
   )
@@ -300,6 +325,7 @@ export interface AgentContextConfig {
   isDelegated: boolean
   canDelegate: boolean
   ownerAgentId: string | null
+  activeTask?: ChatMessage
 }
 
 export class AgentContextBuilder {
@@ -318,6 +344,27 @@ export class AgentContextBuilder {
   ): Promise<{ system: string; messages: Awaited<ReturnType<typeof toModelMessages>> }> {
     const session = this.db.getSession(sessionId)
     if (!session) throw new Error('会话不存在')
+    const activeTask = config.activeTask
+    const activeTaskText = activeTask
+      ? activeTask.parts
+          .filter(
+            (part): part is Extract<MessagePart, { type: 'text' }> =>
+              part.type === 'text'
+          )
+          .map((part) => part.text)
+          .join('\n\n')
+      : currentUserText
+    const activeAttachments = activeTask
+      ? activeTask.parts
+          .filter(
+            (part): part is Extract<MessagePart, { type: 'attachment' }> =>
+              part.type === 'attachment'
+          )
+          .map(
+            (part) =>
+              `- ${part.attachment.name}（${part.attachment.kind}，attachmentId=${part.attachment.id}）`
+          )
+      : []
     const memorySection = this.memory.buildPromptSection(
       currentUserText,
       config.workspacePath,
@@ -341,6 +388,8 @@ export class AgentContextBuilder {
       canDelegate: config.canDelegate,
       session,
       memorySection,
+      activeTaskText,
+      activeAttachments,
       projectInstructions,
       skillSection: this.skills.getPromptSectionText(),
       pluginSections: this.plugins.getPromptSectionTexts(sessionId)
@@ -349,10 +398,25 @@ export class AgentContextBuilder {
       12_000,
       contextTokenBudget() - estimatePromptTokens(system)
     )
-    const trimmed = trimMessagesForContext(recent, remaining)
+    const withoutActiveTask = activeTask
+      ? recent.filter((message) => message.id !== activeTask.id)
+      : recent
+    const activeTaskCost = activeTask
+      ? Math.min(
+          MAX_SINGLE_MESSAGE_TOKENS,
+          estimateMessageTokens(fitMessageForContext(activeTask))
+        )
+      : 0
+    const trimmed = trimMessagesForContext(
+      withoutActiveTask,
+      Math.max(1_000, remaining - activeTaskCost)
+    )
+    const anchored = activeTask
+      ? [fitMessageForContext(activeTask), ...trimmed]
+      : trimmed
     return {
       system,
-      messages: await toModelMessages(trimmed, (attachment) =>
+      messages: await toModelMessages(anchored, (attachment) =>
         this.attachments.readImage(attachment)
       )
     }

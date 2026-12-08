@@ -37,6 +37,20 @@ const TERMINAL_VIDEO_JOB_STATUSES = new Set<VideoJobStatus>([
   'TIMEOUT'
 ])
 
+export function formatDuration(durationMs: number): string {
+  const totalSeconds = Math.max(0, Math.floor(durationMs / 1000))
+  if (totalSeconds === 0) return '不到 1 秒'
+  if (totalSeconds < 60) return `${totalSeconds} 秒`
+
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  const seconds = totalSeconds % 60
+  if (hours > 0) {
+    return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`
+  }
+  return seconds > 0 ? `${minutes} 分钟 ${seconds} 秒` : `${minutes} 分钟`
+}
+
 export interface VideoJobCardSelection {
   part: ToolPart
   count: number
@@ -147,6 +161,25 @@ export function activityPartsForTurn(turn: ConversationTurn): ToolPart[] {
         !part.videoJob
     )
   )
+}
+
+export function hasVisibleAssistantContent(
+  message: ChatMessage,
+  options: {
+    selectedVideoJobCallIds: ReadonlySet<string>
+    activityRendered: boolean
+  }
+): boolean {
+  return message.parts.some((part) => {
+    if (part.type === 'text') return part.text.trim().length > 0
+    if (part.type === 'attachment') return false
+    if (part.status === 'pending') return false
+    if (part.source === 'agent') return true
+    if (part.videoJob) {
+      return options.selectedVideoJobCallIds.has(part.toolCallId)
+    }
+    return !options.activityRendered
+  })
 }
 
 export interface ActivityGroup {

@@ -87,6 +87,7 @@ function ChildMessage({
             <ToolActivity
               key={`activity:${message.id}`}
               parts={activityParts}
+              showSummary={false}
             />
           )
         })}

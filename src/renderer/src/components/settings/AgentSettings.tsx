@@ -72,6 +72,7 @@ const templates: Array<{
     tools: [
       'list_directory',
       'read_file',
+      'apply_patch',
       'write_file',
       'run_command',
       'memory_search'
@@ -97,6 +98,7 @@ const templates: Array<{
       'write_file',
       'cut_service_status',
       'cut_import_assets',
+      'remotion_render',
       'cut_list_assets',
       'cut_list_voices',
       'cut_plan_production',
@@ -273,6 +275,26 @@ export function AgentSettings({
     (provider) => provider.id === editor?.providerId
   )
   const editorHasVideoTools = editor?.name === 'CutAgent'
+  const allToolKeys = useMemo(
+    () => toolOptions.map((option) => option.key),
+    [toolOptions]
+  )
+  const allToolsSelected =
+    allToolKeys.length > 0 &&
+    Boolean(
+      editor && allToolKeys.every((key) => editor.allowedTools.includes(key))
+    )
+
+  const toggleAllTools = (): void => {
+    if (!editor) return
+    const selected = new Set(editor.allowedTools)
+    if (allToolsSelected) {
+      for (const key of allToolKeys) selected.delete(key)
+    } else {
+      for (const key of allToolKeys) selected.add(key)
+    }
+    setEditor({ ...editor, allowedTools: [...selected] })
+  }
 
   return (
     <div className="settings-section">
@@ -578,8 +600,20 @@ export function AgentSettings({
 
           <div className="tool-policy">
             <div className="tool-policy-head">
-              <span>工具白名单</span>
-              <small>未勾选的工具不会暴露给模型</small>
+              <div className="tool-policy-copy">
+                <span>工具白名单</span>
+                <small>未勾选的工具不会暴露给模型</small>
+              </div>
+              <button
+                type="button"
+                className="button subtle small"
+                disabled={allToolKeys.length === 0}
+                title={allToolsSelected ? '取消选择全部工具' : '选择全部工具'}
+                onClick={toggleAllTools}
+              >
+                {allToolsSelected ? <X size={13} /> : <Check size={13} />}
+                {allToolsSelected ? '取消全选' : '全选'}
+              </button>
             </div>
             {groupedTools.map(([source, options]) => (
               <div className="tool-policy-group" key={source}>

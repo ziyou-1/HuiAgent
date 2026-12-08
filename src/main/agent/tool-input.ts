@@ -4,15 +4,44 @@
  * tool layer validates or executes it.
  */
 export function normalizeToolInput(input: unknown): unknown {
-  if (typeof input !== 'string') return input
-  const trimmed = input.trim()
-  if (!trimmed) return input
-  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return input
-  try {
-    const parsed = JSON.parse(trimmed) as unknown
-    if (parsed && typeof parsed === 'object') return parsed
-  } catch {
-    // Keep the original string so the tool returns its normal validation error.
+  let value = input
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (typeof value !== 'string') return value
+    const trimmed = value.trim()
+    if (!trimmed) return value
+    if (
+      !trimmed.startsWith('{') &&
+      !trimmed.startsWith('[') &&
+      !trimmed.startsWith('"')
+    ) {
+      return value
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (parsed && typeof parsed === 'object') return parsed
+      if (typeof parsed === 'string') {
+        const nested = parsed.trim()
+        if (nested.startsWith('{') || nested.startsWith('[')) {
+          value = parsed
+          continue
+        }
+      }
+      return value
+    } catch {
+      // Keep the original string so the caller can report an actionable error.
+      return value
+    }
   }
-  return input
+  return value
+}
+
+export function toolInputProblem(input: unknown): string | null {
+  if (input && typeof input === 'object' && !Array.isArray(input)) return null
+  if (typeof input === 'string') {
+    const trimmed = input.trim()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      return '工具参数 JSON 不完整或无法解析。通常表示单次输出过长被截断；请改用 apply_patch 分成多个小补丁完成。'
+    }
+  }
+  return '工具参数必须是对象。'
 }

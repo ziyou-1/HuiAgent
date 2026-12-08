@@ -17,6 +17,7 @@ const SETTINGS_KEY = 'videoSettings'
 const TOKEN_KEY = 'videoBridgeTokenEncrypted'
 const PID_KEY = 'videoServicePid'
 const DEFAULT_PROJECT_ROOT = 'D:\\Projects\\Autovideo'
+const DEFAULT_REMOTION_PROJECT_ROOT = 'D:\\Projects\\MyAgent\\remotion-video'
 const START_TIMEOUT_MS = 45_000
 const IDLE_TICK_MS = 30_000
 
@@ -86,6 +87,7 @@ export class VideoServiceManager {
   getSettings(): VideoServiceSettings {
     const fallback: VideoServiceSettings = {
       projectRoot: this.defaultProjectRoot,
+      remotionProjectRoot: DEFAULT_REMOTION_PROJECT_ROOT,
       baseUrl: 'http://127.0.0.1:3000',
       autoStart: true,
       idleStopMinutes: 10,
@@ -551,6 +553,7 @@ export class VideoServiceManager {
     const idleStopMinutes = Number(input.idleStopMinutes)
     return {
       projectRoot: resolve(projectRoot),
+      remotionProjectRoot: resolve(input.remotionProjectRoot?.trim() || DEFAULT_REMOTION_PROJECT_ROOT),
       baseUrl: baseUrl.replace(/\/+$/, ''),
       autoStart: input.autoStart !== false,
       idleStopMinutes:

@@ -19,6 +19,7 @@ import {
   checkArtifactTechnical,
   checkContentCompliance
 } from './trendlume-quality'
+import { auditVideoFile, compactVideoAudit } from '../video-studio/quality'
 import { artifactById, finalArtifactOf } from './trendlume-client'
 import {
   type CreateTrendlumeVideoInput,
@@ -807,7 +808,7 @@ export function getTrendlumeTools(
       name: 'trendlume_check_artifact',
       displayName: '检查 Trendlume 成片',
       description:
-        '下载 final_video，检查非空文件、视频流、音频流、时长和画幅，并抽取 3 张关键帧供目视检查。检查结果会持久化，作为导出前置条件。',
+        '下载 final_video，检查非空文件、视频流、音频流、时长和画幅，并抽取 3 张关键帧供目视检查。随后附加深度质量审计（黑帧、冻结、亮度跳变、运动强度、节奏、音频削波/静音）与关键帧。检查结果会持久化，作为导出前置条件。',
       source: 'trendlume',
       risk: 'read',
       approval: 'never',
@@ -837,6 +838,13 @@ export function getTrendlumeTools(
           expectedAspectRatio: projectAspect(project, artifact),
           signal: execution?.signal
         })
+        const deepAudit = await auditVideoFile({
+          filePath,
+          expectedAspectRatio: projectAspect(project, artifact),
+          signal: execution?.signal
+        }).catch((error: unknown) => ({
+          error: error instanceof Error ? error.message : String(error)
+        }))
         const existing = db.getTrendlumeReview({
           sessionId,
           taskId: task.id,
@@ -852,6 +860,7 @@ export function getTrendlumeTools(
             checks: result.checks,
             probe: result.probe,
             frameCount: result.frameCount,
+            deepAudit: 'status' in deepAudit ? compactVideoAudit(deepAudit) : deepAudit,
             localPath: filePath
           },
           compliance: compliance ?? null,
@@ -877,6 +886,8 @@ export function getTrendlumeTools(
               checks: result.checks,
               probe: result.probe,
               frameCount: result.frameCount,
+              deepAudit: 'status' in deepAudit ? compactVideoAudit(deepAudit) : deepAudit,
+              localPath: filePath,
               review: reviewView(review)
             },
             null,
@@ -884,7 +895,9 @@ export function getTrendlumeTools(
           ),
           summary:
             result.status === 'passed'
-              ? `技术检查通过，已抽取 ${result.frameCount} 张关键帧`
+              ? `技术检查通过，已抽取 ${result.frameCount} 张关键帧${
+                  'status' in deepAudit ? `，深度审计 ${deepAudit.status}` : ''
+                }`
               : '技术检查失败，导出已被阻止',
           attachments: result.attachments
         }

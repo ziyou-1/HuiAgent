@@ -59,7 +59,13 @@ describe('Magpie integration', () => {
         JSON.stringify({
           data: [
             { id: 'group/free-first', display_name: 'free-first', owned_by: 'zen' },
-            { id: 'deepseek/deepseek-flash', display_name: 'DeepSeek Flash', owned_by: 'deepseek' }
+            {
+              id: 'deepseek/deepseek-flash',
+              display_name: 'DeepSeek Flash',
+              owned_by: 'deepseek',
+              max_output_tokens: 32768,
+              reasoning: true
+            }
           ]
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -72,6 +78,10 @@ describe('Magpie integration', () => {
       'deepseek/deepseek-flash',
       'group/free-first'
     ])
+    expect(models[0]).toMatchObject({
+      maxOutputTokens: 32768,
+      reasoning: true
+    })
     expect(pickRecommendedMagpieModel(models)).toBe('deepseek/deepseek-flash')
   })
 })

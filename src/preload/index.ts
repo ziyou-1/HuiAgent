@@ -96,6 +96,7 @@ const api: HuiApi = {
     saveSettings: (settings: VideoServiceSettings) =>
       ipcRenderer.invoke('video:settings-save', settings),
     voices: () => ipcRenderer.invoke('video:voices'),
+    workflows: () => ipcRenderer.invoke('video:workflows'),
     status: () => ipcRenderer.invoke('video:status'),
     test: () => ipcRenderer.invoke('video:test'),
     start: () => ipcRenderer.invoke('video:start'),
