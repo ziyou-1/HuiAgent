@@ -586,6 +586,26 @@ export default function App(): React.JSX.Element {
     [activeRunId, showToast]
   )
 
+  const changeSessionReasoningEffort = useCallback(
+    async (effort: import('@shared/contracts').ReasoningEffort | null): Promise<void> => {
+      const sessionId = currentIdRef.current
+      if (!sessionId) return
+      if (activeRunId) {
+        showToast('error', '请先停止当前任务，再修改思考档位')
+        return
+      }
+      try {
+        const updated = await window.hui.sessions.setReasoningEffort(sessionId, effort)
+        setSessions((previous) =>
+          previous.map((session) => (session.id === updated.id ? updated : session))
+        )
+      } catch (error) {
+        showToast('error', errorMessage(error))
+      }
+    },
+    [activeRunId, showToast]
+  )
+
   const changeSessionPermission = useCallback(
     async (mode: PermissionMode): Promise<void> => {
       const sessionId = currentIdRef.current
@@ -1264,6 +1284,7 @@ export default function App(): React.JSX.Element {
             onOpenSettings={openSettings}
             onSend={sendMessage}
             onModelChange={(model) => void changeSessionModel(model)}
+            onReasoningEffortChange={(effort) => void changeSessionReasoningEffort(effort)}
             onPermissionChange={(mode) =>
               void changeSessionPermission(mode)
             }

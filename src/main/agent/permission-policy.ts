@@ -1,5 +1,6 @@
 import type { PermissionMode } from '@shared/contracts'
 import type { ToolSpec } from '../tools/types'
+import { isDestructiveCommand } from './command-guard'
 
 export type ComputerApprovalRisk = 'safe' | 'submit' | 'unknown' | null
 
@@ -9,6 +10,13 @@ export async function toolNeedsApproval(
   input: unknown,
   computerRisk: ComputerApprovalRisk = null
 ): Promise<boolean> {
+  if (spec.name === 'run_command') {
+    const args = input as Record<string, unknown> | null
+    const command =
+      args && typeof args.command === 'string' ? args.command : ''
+    if (isDestructiveCommand(command)) return true
+  }
+
   if (mode === 'full') return false
 
   if (spec.name === 'computer_act') {

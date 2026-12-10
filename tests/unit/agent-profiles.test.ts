@@ -141,6 +141,37 @@ describe('AgentProfileService', () => {
     expect(db.getAgentProfile(legacy.id)?.allowedTools).toContain('apply_patch')
   })
 
+  it('enables local audio analysis for agents that can read files', async () => {
+    const db = new HuiDatabase(':memory:')
+    databases.push(db)
+    const providers = new ProviderService(db, new MemorySecretStore())
+    const profiles = new AgentProfileService(db, providers)
+    const provider = providers.save({
+      name: 'Mock',
+      baseUrl: 'https://example.com/v1',
+      model: 'mock-model',
+      apiKey: 'sk-test',
+      isDefault: true
+    })
+    const fire = db.saveAgentProfile(
+      {
+        name: 'FireAgent',
+        description: '',
+        systemPrompt: '热点情报',
+        providerId: provider.id,
+        model: 'mock-model',
+        workspacePath: null,
+        allowedTools: ['read_file'],
+        enabled: true
+      },
+      null
+    )
+
+    profiles.prepareAll()
+
+    expect(db.getAgentProfile(fire.id)?.allowedTools).toContain('audio_analyze')
+  })
+
   it('lazily creates the built-in CutAgent once with the parent workspace', async () => {
     const db = new HuiDatabase(':memory:')
     databases.push(db)

@@ -280,6 +280,26 @@ describe('agent helpers', () => {
     expect(JSON.stringify(content)).not.toContain('ignored')
   })
 
+  it('routes audio attachments to the local audio tool instead of model audio input', async () => {
+    const message: ChatMessage = {
+      id: 'audio-1', sessionId: 's1', role: 'user', content: '听一下',
+      createdAt: new Date().toISOString(), parts: [
+        { type: 'text', text: '听一下' },
+        { type: 'attachment', attachment: {
+          id: 'audio-attachment', name: 'voice.mp3', mimeType: 'audio/mpeg',
+          size: 3, kind: 'audio', storageKey: 's1/audio-attachment/voice.mp3'
+        } }
+      ]
+    }
+    const converted = await toModelMessages([message], async () => ({
+      data: Buffer.from('abc').toString('base64'), mimeType: 'audio/mpeg'
+    }))
+    const content = converted[0]?.content
+    expect(typeof content).toBe('string')
+    expect(content).toContain('audio_analyze')
+    expect(content).not.toContain('"type":"file"')
+  })
+
   it('allows only read and web lookup tools in plan mode', () => {
     const base = {
       name: 'read_file',
@@ -352,6 +372,7 @@ describe('agent helpers', () => {
       summary: '',
       summaryCursor: 0,
       model: null,
+      reasoningEffort: null,
       workspacePath: null,
       videoProfile: null,
       trendlumeProfile: null,

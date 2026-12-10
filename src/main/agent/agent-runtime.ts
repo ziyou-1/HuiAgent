@@ -59,9 +59,11 @@ import type { TerminalManager } from '../terminal/terminal-manager'
 import { getComputerTools } from '../tools/computer-tools'
 import { ToolExecutionError } from '../tools/errors'
 import { getLocalTools } from '../tools/local-tools'
+import { getAudioTools } from '../tools/audio-tools'
 import type { ToolExecutionContext, ToolSpec } from '../tools/types'
 import { AgentProfileService } from './agent-profile-service'
 import { ApprovalManager } from './approval-manager'
+import { CommandAuditService } from './command-audit'
 import { QuestionManager } from './question-manager'
 import {
   AgentContextBuilder,
@@ -173,6 +175,9 @@ function isAbortError(error: unknown): boolean {
 
 function describeRunError(error: unknown): string {
   const message = describeProviderError(error)
+  if (/input_audio|audio media type|音频输入|audio input/i.test(message)) {
+    return `当前模型不支持直接音频输入。请改用 audio_analyze 工具识别音频；如工具不可用，请检查本机音频运行时。${message}`
+  }
   if (/image|vision|multimodal|screenshot|图片|视觉|多模态/i.test(message)) {
     return `当前模型不支持或拒绝图片输入。请在当前会话切换到支持视觉输入的模型后重试。${message}`
   }
@@ -205,6 +210,8 @@ export class AgentRuntime {
   private readonly computerGrants = new Map<string, ComputerTaskGrant>()
   private readonly runGuards = new Map<string, ComputerRunGuard>()
   private readonly contextBuilder: AgentContextBuilder
+  private readonly commandAudit: CommandAuditService
+  private readonly commandAuditDir: string
 
   constructor(
     private readonly db: HuiDatabase,
@@ -234,6 +241,9 @@ export class AgentRuntime {
       skills,
       attachments
     )
+    this.commandAuditDir =
+      process.env.HUIAGENT_DATA_DIR?.trim() || 'D:\\HuiAgent\\Data'
+    this.commandAudit = new CommandAuditService(this.commandAuditDir)
   }
 
   async send(input: ChatSendInput): Promise<ChatSendResult> {
@@ -690,13 +700,19 @@ export class AgentRuntime {
         system: context.system,
         messages: context.messages,
         tools: Object.keys(aiTools).length > 0 ? aiTools : undefined,
-        temperature: session.computerTarget === 'host' ? 0.2 : 0.4,
+        temperature: session.reasoningEffort === null
+          ? (session.computerTarget === 'host' ? 0.2 : 0.4)
+          : undefined,
+        providerOptions: session.reasoningEffort === null
+          ? undefined
+          : { openaiCompatible: { reasoningEffort: session.reasoningEffort } },
         maxOutputTokens: execution.maxOutputTokens,
         maxRetries: 1,
         abortSignal: run.controller.signal
       })
 
       let text = ''
+      let finishReason: string | undefined
       for await (const part of result.fullStream) {
         if (part.type === 'text-delta') {
           text += part.text
@@ -745,6 +761,9 @@ export class AgentRuntime {
         if (part.type === 'abort') {
           throw new DOMException('Aborted', 'AbortError')
         }
+        if (part.type === 'finish') {
+          finishReason = part.finishReason
+        }
       }
       message.content = text
       this.db.updateMessage(message)
@@ -757,7 +776,14 @@ export class AgentRuntime {
         (part): part is ToolPart =>
           part.type === 'tool' && part.status === 'pending'
       )
-      if (toolParts.length === 0) return text
+      if (toolParts.length === 0) {
+        if (!text.trim()) {
+          throw new Error(
+            `模型未返回回答或工具调用（结束原因：${finishReason ?? '未知'}）。请重试或切换模型。`
+          )
+        }
+        return text
+      }
 
       for (const toolPart of toolParts) {
         if (run.controller.signal.aborted) {
@@ -908,6 +934,9 @@ export class AgentRuntime {
             toolCallId: toolPart.toolCallId,
             permissionMode: execution.permissionMode,
             approved: decision === 'allow' || decision === 'allow-task',
+            sessionId: run.sessionId,
+            runId: run.runId,
+            auditCommand: this.commandAuditHandler(run),
             onDelegation: (delegation) => {
               toolPart.delegation = delegation
               this.db.updateMessage(message)
@@ -971,6 +1000,32 @@ export class AgentRuntime {
     throw new Error(
       `检测到连续 ${REPEATED_TOOL_CALL_LIMIT} 次完全相同的工具调用（${toolPart.displayName}），参数和结果均未变化。任务已停止，请调整执行方式后重试。`
     )
+  }
+
+  private commandAuditHandler(
+    run: ActiveRun
+  ): NonNullable<ToolExecutionContext['auditCommand']> {
+    return async (entry) => {
+      try {
+        const summary = CommandAuditService.summarize(entry.command)
+        await this.commandAudit.record({
+          sessionId: run.sessionId,
+          runId: run.runId,
+          toolCallId: null,
+          permissionMode: entry.permissionMode,
+          workspace: entry.workspace,
+          command: entry.command,
+          destructive: summary.destructive,
+          patterns: summary.patterns,
+          exitCode: entry.exitCode,
+          timedOut: entry.timedOut,
+          outputChars: entry.outputChars,
+          error: entry.error
+        })
+      } catch {
+        // Audit failures must never block the tool call itself.
+      }
+    }
   }
 
   private questionHandler(
@@ -1210,6 +1265,7 @@ export class AgentRuntime {
   ): ToolSpec[] {
     const specs = [
       ...getLocalTools(execution.workspacePath, execution.permissionMode),
+      ...this.audioTools(run),
       ...this.memory.getTools(
         execution.workspacePath,
         run.sessionId,
@@ -1301,6 +1357,63 @@ export class AgentRuntime {
     return delegation
       ? [...filtered, delegation]
       : filtered
+  }
+
+  private audioTools(run: ActiveRun): ToolSpec[] {
+    return getAudioTools({
+      workspacePath: this.getSessionWorkspace(run.sessionId),
+      permissionMode: run.permissionMode,
+      resolveAttachment: async (attachmentId) => {
+        let candidateId: string | null = run.sessionId
+        const visited = new Set<string>()
+        while (candidateId && !visited.has(candidateId)) {
+          visited.add(candidateId)
+          if (attachmentId) {
+            const stored = await this.attachments
+              .resolveStored(candidateId, attachmentId)
+              .catch(() => null)
+            if (stored) {
+              if (stored.attachment.kind !== 'audio') {
+                throw new Error(`附件“${stored.attachment.name}”不是音频`)
+              }
+              return {
+                path: stored.path,
+                attachment: stored.attachment,
+                sessionId: candidateId
+              }
+            }
+            candidateId = this.db.getSession(candidateId)?.parentSessionId ?? null
+            continue
+          }
+          const messages = this.db.getMessages(candidateId)
+          for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
+            const parts = messages[messageIndex]?.parts ?? []
+            for (let partIndex = parts.length - 1; partIndex >= 0; partIndex -= 1) {
+              const part = parts[partIndex]
+              if (part?.type !== 'attachment' || part.attachment.kind !== 'audio') {
+                continue
+              }
+              const stored = await this.attachments
+                .resolveStored(candidateId, part.attachment.id)
+                .catch(() => null)
+              if (stored) {
+                return {
+                  path: stored.path,
+                  attachment: stored.attachment,
+                  sessionId: candidateId
+                }
+              }
+            }
+          }
+          candidateId = this.db.getSession(candidateId)?.parentSessionId ?? null
+        }
+        throw new Error(
+          attachmentId
+            ? `当前会话及父会话中找不到音频附件：${attachmentId}`
+            : '当前会话及父会话中没有音频附件。请先上传音频，或改用 path 参数指定工作区文件。'
+        )
+      }
+    })
   }
 
   private createDelegationTool(

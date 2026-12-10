@@ -65,6 +65,8 @@ const api: HuiApi = {
     branch: (id: string, throughMessageId?: string | null) =>
       ipcRenderer.invoke('session:branch', id, throughMessageId),
     setModel: (id: string, model: string) => ipcRenderer.invoke('session:set-model', id, model),
+    setReasoningEffort: (id: string, effort: import('@shared/contracts').ReasoningEffort | null) =>
+      ipcRenderer.invoke('session:set-reasoning-effort', id, effort),
     setVideoProfile: (id: string, videoProfile: CutOutputProfileSettings) =>
       ipcRenderer.invoke('session:set-video-profile', id, videoProfile),
     setTrendlumeProfile: (id: string, profile: TrendlumeGenerationProfile) =>

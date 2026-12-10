@@ -275,6 +275,12 @@ export function registerIpc(services: IpcServices): void {
     }
     return db.setSessionModel(id, model)
   })
+  ipcMain.handle('session:set-reasoning-effort', (_event, id: string, effort: unknown) => {
+    if (agent.isSessionActive(id)) {
+      throw new Error('当前会话正在运行，请先停止任务再修改思考档位')
+    }
+    return db.setSessionReasoningEffort(id, effort as import('@shared/contracts').ReasoningEffort | null)
+  })
   ipcMain.handle(
     'session:set-video-profile',
     (_event, id: string, videoProfile: CutOutputProfileSettings) => {

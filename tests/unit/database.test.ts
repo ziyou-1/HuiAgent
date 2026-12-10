@@ -61,6 +61,7 @@ describe('HuiDatabase', () => {
     db.addMessage(source.id, 'user', [{ type: 'text', text: '第二问' }])
     db.addMessage(source.id, 'assistant', [{ type: 'text', text: '第二答' }])
     db.updateSessionSummary(source.id, '较早内容摘要', 2)
+    db.setSessionReasoningEffort(source.id, 'high')
 
     const pinned = db.setSessionPinned(source.id, true)
     expect(pinned.pinnedAt).toBeTruthy()
@@ -74,6 +75,7 @@ describe('HuiDatabase', () => {
       title: '项目排查 · 分支',
       summary: '',
       summaryCursor: 0,
+      reasoningEffort: 'high',
       workspacePath: 'D:\\Projects\\Alpha',
       permissionMode: 'auto',
       pinnedAt: null,
@@ -164,6 +166,11 @@ describe('HuiDatabase', () => {
       reasoning: true
     })
     expect(session.model).toBeNull()
+    expect(session.reasoningEffort).toBeNull()
+    expect(db.setSessionReasoningEffort(session.id, 'xhigh').reasoningEffort).toBe('xhigh')
+    expect(db.getSession(session.id)?.reasoningEffort).toBe('xhigh')
+    expect(db.setSessionReasoningEffort(session.id, null).reasoningEffort).toBeNull()
+    expect(() => db.setSessionReasoningEffort(session.id, 'invalid' as 'high')).toThrow(/思考档位/)
     expect(session.workspacePath).toBeNull()
     expect(session.videoProfile).toBeNull()
     expect(session.permissionMode).toBe('ask')
@@ -460,6 +467,7 @@ describe('HuiDatabase', () => {
       migrated = new HuiDatabase(path)
       expect(migrated.getProvider('legacy-provider')?.models).toEqual([])
       expect(migrated.getSession('legacy-session')?.model).toBeNull()
+      expect(migrated.getSession('legacy-session')?.reasoningEffort).toBeNull()
       expect(migrated.getSession('legacy-session')?.computerTarget).toBe('agent')
       expect(migrated.getSession('legacy-session')?.agentProfileId).toBeNull()
       expect(migrated.getSession('legacy-session')?.kind).toBe('root')

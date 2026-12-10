@@ -264,7 +264,7 @@ export interface ToolPart {
   attachments?: ToolAttachment[]
 }
 
-export type AttachmentKind = 'text' | 'image' | 'document' | 'video'
+export type AttachmentKind = 'text' | 'image' | 'document' | 'video' | 'audio'
 
 export interface FileAttachment {
   id: string
@@ -326,6 +326,7 @@ export interface Session {
   summary: string
   summaryCursor: number
   model: string | null
+  reasoningEffort: ReasoningEffort | null
   workspacePath: string | null
   videoProfile: CutOutputProfileSettings | null
   trendlumeProfile: TrendlumeGenerationProfile | null
@@ -349,6 +350,8 @@ export interface Session {
   createdAt: string
   updatedAt: string
 }
+
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 export type SessionKind = 'root' | 'standalone' | 'delegated'
 export type SessionRunStatus =
@@ -1379,6 +1382,7 @@ export interface HuiApi {
     setArchived(id: string, archived: boolean): Promise<Session>
     branch(id: string, throughMessageId?: string | null): Promise<Session>
     setModel(id: string, model: string): Promise<Session>
+    setReasoningEffort(id: string, effort: ReasoningEffort | null): Promise<Session>
     setVideoProfile(
       id: string,
       videoProfile: CutOutputProfileSettings

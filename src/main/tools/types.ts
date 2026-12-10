@@ -25,6 +25,17 @@ export interface ToolExecutionContext {
   approved?: boolean
   onDelegation?: (delegation: DelegationRef) => void
   onQuestion?: (question: UserQuestion) => Promise<string | null>
+  sessionId?: string
+  runId?: string
+  auditCommand?: (entry: {
+    command: string
+    workspace: string
+    permissionMode: string
+    exitCode: number | null
+    timedOut: boolean
+    outputChars: number
+    error: string | null
+  }) => Promise<void>
 }
 
 export interface ToolSpec {

@@ -21,6 +21,7 @@ import type {
   ProviderDraft,
   ProviderModelOption,
   ProviderProfile,
+  ReasoningEffort,
   Session,
   SessionKind,
   SessionRunStatus,
@@ -34,6 +35,16 @@ import {
   normalizeTrendlumeGenerationProfile
 } from '@shared/contracts'
 import { DEFAULT_SESSION_TITLE, DEFAULT_SYSTEM_PROMPT } from '@shared/defaults'
+
+const REASONING_EFFORTS: ReasoningEffort[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+]
 
 export interface ProviderRecord extends ProviderProfile {
   apiKeyEncrypted: string
@@ -311,6 +322,7 @@ export class HuiDatabase {
         summary TEXT NOT NULL DEFAULT '',
         summary_cursor INTEGER NOT NULL DEFAULT 0,
         model TEXT,
+        reasoning_effort TEXT,
         workspace_path TEXT,
         video_profile_json TEXT,
         trendlume_profile_json TEXT,
@@ -497,6 +509,9 @@ export class HuiDatabase {
     const hadRunStatus = sessionColumns.some((column) => column.name === 'run_status')
     if (!sessionColumns.some((column) => column.name === 'model')) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN model TEXT`)
+    }
+    if (!sessionColumns.some((column) => column.name === 'reasoning_effort')) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT`)
     }
     if (!sessionColumns.some((column) => column.name === 'video_profile_json')) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN video_profile_json TEXT`)
@@ -1197,19 +1212,20 @@ export class HuiDatabase {
       this.db
         .prepare(
           `INSERT INTO sessions
-            (id, title, summary, summary_cursor, model, workspace_path,
+            (id, title, summary, summary_cursor, model, reasoning_effort, workspace_path,
              video_profile_json, trendlume_profile_json, permission_mode, goal,
              plan_mode, computer_target, agent_profile_id, parent_session_id,
              parent_run_id, delegation_tool_call_id, kind, run_status,
              run_error, run_step, run_started_at, run_finished_at,
              pinned_at, unread, archived_at, created_at, updated_at)
-           VALUES (?, ?, '', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL,
+           VALUES (?, ?, '', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL,
                    ?, 'idle', NULL, 0, NULL, NULL, NULL, 0, NULL, ?, ?)`
         )
         .run(
           id,
           title,
           asNullableString(sourceRow.model),
+          asNullableString(sourceRow.reasoning_effort),
           asNullableString(sourceRow.workspace_path),
           asNullableString(sourceRow.video_profile_json),
           asNullableString(sourceRow.trendlume_profile_json),
@@ -1261,6 +1277,17 @@ export class HuiDatabase {
     const result = this.db
       .prepare('UPDATE sessions SET model = ?, updated_at = ? WHERE id = ?')
       .run(selected, new Date().toISOString(), id)
+    if (Number(result.changes) === 0) throw new Error('会话不存在')
+    return this.getSession(id)!
+  }
+
+  setSessionReasoningEffort(id: string, effort: ReasoningEffort | null): Session {
+    if (effort !== null && !REASONING_EFFORTS.includes(effort)) {
+      throw new Error('不支持的思考档位')
+    }
+    const result = this.db
+      .prepare('UPDATE sessions SET reasoning_effort = ?, updated_at = ? WHERE id = ?')
+      .run(effort, new Date().toISOString(), id)
     if (Number(result.changes) === 0) throw new Error('会话不存在')
     return this.getSession(id)!
   }
@@ -1430,6 +1457,7 @@ export class HuiDatabase {
       summary: asString(row.summary),
       summaryCursor: asNumber(row.summary_cursor),
       model: asNullableString(row.model),
+      reasoningEffort: REASONING_EFFORTS.find((effort) => effort === row.reasoning_effort) ?? null,
       workspacePath: asNullableString(row.workspace_path),
       videoProfile:
         row.video_profile_json === null || row.video_profile_json === undefined

@@ -583,7 +583,39 @@ export function getLocalTools(
         } catch {
           throw new Error('工作区不可访问')
         }
-        return runCommand(target, command, context?.signal)
+        let exitCode: number | null = null
+        let timedOut = false
+        let outputChars = 0
+        let error: string | null = null
+        try {
+          const result = await runCommand(target, command, context?.signal)
+          const parsed = JSON.parse(result) as {
+            exitCode?: number | null
+            timedOut?: boolean
+            stdout?: string
+            stderr?: string
+          }
+          exitCode = typeof parsed.exitCode === 'number' ? parsed.exitCode : null
+          timedOut = Boolean(parsed.timedOut)
+          outputChars =
+            (parsed.stdout?.length ?? 0) + (parsed.stderr?.length ?? 0)
+          return result
+        } catch (caught) {
+          error = caught instanceof Error ? caught.message : String(caught)
+          throw caught
+        } finally {
+          if (context?.auditCommand) {
+            await context.auditCommand({
+              command,
+              workspace: target,
+              permissionMode: context.permissionMode ?? 'ask',
+              exitCode,
+              timedOut,
+              outputChars,
+              error
+            })
+          }
+        }
       }
     }
   ]

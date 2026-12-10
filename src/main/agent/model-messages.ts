@@ -68,6 +68,9 @@ function attachmentText(parts: MessagePart[]): string {
       if (attachment.text) {
         return `<attachment name="${attachment.name}">\n${attachment.text}\n</attachment>`
       }
+      if (attachment.kind === 'audio') {
+        return `[音频附件：${attachment.name}，${attachment.mimeType}，${attachment.size} 字节，attachmentId=${attachment.id}。请调用 audio_analyze 工具识别后再回答，不要声称不支持音频。]`
+      }
       return `[附件：${attachment.name}，类型=${attachment.kind}，${attachment.mimeType}，${attachment.size} 字节，attachmentId=${attachment.id}]`
     })
     .join('\n\n')
@@ -136,9 +139,8 @@ export async function toModelMessages(
         )
         .map((part) => part.attachment)
       if (resolveImage && images.length > 0) {
-        const files = await Promise.all(images.map((attachment) => resolveImage(attachment)))
         const compacted = await Promise.all(
-          files.map((file) => compactInlineImage(file))
+          images.map((attachment) => resolveImage(attachment).then(compactInlineImage))
         )
         const visibleFiles = compacted.filter(
           (file): file is NonNullable<typeof file> => Boolean(file)

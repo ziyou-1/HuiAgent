@@ -4,6 +4,10 @@ import {
   toolNeedsApproval,
   type ComputerApprovalRisk
 } from '../../src/main/agent/permission-policy'
+import {
+  findDestructiveCommands,
+  isDestructiveCommand
+} from '../../src/main/agent/command-guard'
 import type { ToolSpec } from '../../src/main/tools/types'
 
 function tool(
@@ -122,5 +126,42 @@ describe('toolNeedsApproval', () => {
     expect(results.ask).toEqual([true, true, true, true])
     expect(results.auto).toEqual([false, true, true, true])
     expect(results.full).toEqual([false, false, false, false])
+  })
+
+  it('flags destructive commands for approval in every permission mode', async () => {
+    const command = tool('run_command', { risk: 'execute', approval: 'always' })
+    const destructive = [
+      'Remove-Item -Recurse -Force C:\\important',
+      'git reset --hard HEAD~1',
+      'git push origin main --force',
+      'format D:',
+      'shutdown /s /t 0',
+      'docker system prune -af',
+      'npm publish'
+    ]
+    for (const text of destructive) {
+      expect(isDestructiveCommand(text)).toBe(true)
+      for (const mode of modes) {
+        expect(await toolNeedsApproval(command, mode, { command: text })).toBe(true)
+      }
+    }
+  })
+
+  it('leaves benign commands subject to the normal approval matrix', async () => {
+    const command = tool('run_command', { risk: 'execute', approval: 'always' })
+    const benign = ['Get-ChildItem', 'npm test', 'git status', 'echo hello']
+    for (const text of benign) {
+      expect(isDestructiveCommand(text)).toBe(false)
+      expect(await toolNeedsApproval(command, 'ask', { command: text })).toBe(true)
+      expect(await toolNeedsApproval(command, 'auto', { command: text })).toBe(true)
+      expect(await toolNeedsApproval(command, 'full', { command: text })).toBe(false)
+    }
+  })
+
+  it('reports which destructive patterns matched', () => {
+    const findings = findDestructiveCommands('Remove-Item -Recurse C:\\x; git reset --hard')
+    const patterns = findings.map((finding) => finding.pattern)
+    expect(patterns).toContain('remove-item')
+    expect(patterns).toContain('git-reset-hard')
   })
 })

@@ -29,6 +29,7 @@ import {
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 const MAX_VIDEO_BYTES = 1024 * 1024 * 1024
+const MAX_AUDIO_BYTES = 256 * 1024 * 1024
 const MAX_VIDEO_BUFFER_BYTES = 256 * 1024 * 1024
 const MAX_TEXT_BYTES = 256 * 1024
 const MAX_DOCUMENT_CHARS = 100_000
@@ -98,6 +99,28 @@ function extensionForVideoMime(
   }
 }
 
+function extensionForAudioMime(
+  name: string | undefined,
+  mimeType: string
+): string | null {
+  const namedExtension = name ? extname(name).toLowerCase() : ''
+  if (classifyAttachment(name ?? '') === 'audio' && namedExtension) {
+    return namedExtension
+  }
+  return {
+    'audio/mpeg': '.mp3',
+    'audio/mp3': '.mp3',
+    'audio/wav': '.wav',
+    'audio/x-wav': '.wav',
+    'audio/mp4': '.m4a',
+    'audio/aac': '.aac',
+    'audio/flac': '.flac',
+    'audio/ogg': '.ogg',
+    'audio/opus': '.opus',
+    'audio/x-ms-wma': '.wma'
+  }[mimeType.toLowerCase()] ?? null
+}
+
 export class AttachmentService {
   private readonly root: string
   private readonly stagingRoot: string
@@ -139,14 +162,18 @@ export class AttachmentService {
       const kind = classifyAttachment(basename(path))
       if (!kind) {
         throw new Error(
-          `暂不支持该文件类型：${basename(path)}。支持文本/代码、图片、视频、PDF、DOCX、XLSX 和 PPTX。`
+          `暂不支持该文件类型：${basename(path)}。支持文本/代码、图片、音频、视频、PDF、DOCX、XLSX 和 PPTX。`
         )
       }
-      const limit = kind === 'video' ? MAX_VIDEO_BYTES : MAX_ATTACHMENT_BYTES
+      const limit = kind === 'video'
+        ? MAX_VIDEO_BYTES
+        : kind === 'audio'
+          ? MAX_AUDIO_BYTES
+          : MAX_ATTACHMENT_BYTES
       if (info.size > limit) {
         throw new Error(
-          `${kind === 'video' ? '视频' : '文件'}超过 ${
-            kind === 'video' ? '1 GB' : '20 MB'
+          `${kind === 'video' ? '视频' : kind === 'audio' ? '音频' : '文件'}超过 ${
+            kind === 'video' ? '1 GB' : kind === 'audio' ? '256 MB' : '20 MB'
           }：${basename(path)}`
         )
       }
@@ -229,17 +256,20 @@ export class AttachmentService {
     if (input.mimeType.toLowerCase().startsWith('image/')) {
       return this.ingestClipboardImage(input)
     }
-    const extension = extensionForVideoMime(input.name, input.mimeType)
+    const extension = extensionForVideoMime(input.name, input.mimeType) ??
+      extensionForAudioMime(input.name, input.mimeType)
     if (!extension) {
       throw new Error(
-        '剪贴板文件格式不受支持，仅支持图片或 MP4、MOV、WebM、MKV、AVI 等视频'
+        '剪贴板文件格式不受支持，仅支持图片、MP3、WAV、M4A、FLAC、OGG、OPUS 或常见视频'
       )
     }
     const bytes = Buffer.from(input.bytes)
-    if (bytes.length === 0) throw new Error('剪贴板视频为空')
-    if (bytes.length > MAX_VIDEO_BUFFER_BYTES) {
+    const isAudio = extensionForAudioMime(input.name, input.mimeType) !== null
+    if (bytes.length === 0) throw new Error(`剪贴板${isAudio ? '音频' : '视频'}为空`)
+    const maxBufferBytes = isAudio ? MAX_AUDIO_BYTES : MAX_VIDEO_BUFFER_BYTES
+    if (bytes.length > maxBufferBytes) {
       throw new Error(
-        '无法读取该视频的本地路径，且文件超过 256 MB。请使用“添加文件”或直接拖拽视频。'
+        `无法读取该${isAudio ? '音频' : '视频'}的本地路径，且文件超过 256 MB。请使用“添加文件”或直接拖拽文件。`
       )
     }
     const temporaryDirectory = join(
@@ -430,7 +460,7 @@ export class AttachmentService {
     const kind = classifyAttachment(displayName)
     if (!kind) {
       throw new Error(
-        `暂不支持该文件类型：${displayName}。支持文本/代码、图片、视频、PDF、DOCX、XLSX 和 PPTX。`
+        `暂不支持该文件类型：${displayName}。支持文本/代码、图片、音频、视频、PDF、DOCX、XLSX 和 PPTX。`
       )
     }
     const id = randomUUID()

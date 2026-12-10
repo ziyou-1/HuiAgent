@@ -249,6 +249,7 @@ export class AgentProfileService {
       }
     }
     this.upgradeEditingTools(setupWarnings)
+    this.upgradeAudioTool(setupWarnings)
     const servers = new Map(mcpServers.map((server) => [server.id, server]))
     const agents = this.db
       .listAgentProfiles()
@@ -290,6 +291,37 @@ export class AgentProfileService {
       } catch (error) {
         warnings.push(
           `${profile.name}: 无法升级文件编辑工具（${
+            error instanceof Error ? error.message : String(error)
+          }）`
+        )
+      }
+    }
+  }
+
+  /**
+   * Audio analysis is a read-only local capability. Agents that can already
+   * read local files get it automatically so uploaded audio is never rejected
+   * merely because the bound model lacks native audio input.
+   */
+  private upgradeAudioTool(warnings: string[]): void {
+    for (const profile of this.db.listAgentProfiles()) {
+      if (
+        !profile.allowedTools.includes('read_file') ||
+        profile.allowedTools.includes('audio_analyze')
+      ) {
+        continue
+      }
+      try {
+        this.db.saveAgentProfile(
+          {
+            ...profile,
+            allowedTools: [...profile.allowedTools, 'audio_analyze']
+          },
+          profile
+        )
+      } catch (error) {
+        warnings.push(
+          `${profile.name}: 无法启用音频识别工具（${
             error instanceof Error ? error.message : String(error)
           }）`
         )

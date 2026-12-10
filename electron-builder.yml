@@ -28,6 +28,10 @@ extraResources:
     to: office
     filter:
       - "**/*"
+  - from: resources/audio
+    to: audio
+    filter:
+      - "**/*"
 win:
   icon: build/icon.png
   target:

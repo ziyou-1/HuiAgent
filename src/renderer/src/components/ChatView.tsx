@@ -34,6 +34,7 @@ import {
   Square,
   Target,
   Upload,
+  Volume2,
   UserRound,
   Wrench,
   X
@@ -47,6 +48,7 @@ import type {
   CutOutputProfileSettings,
   FileAttachment,
   PermissionMode,
+  ReasoningEffort,
   ProviderProfile,
   Session,
   SkillInfo,
@@ -185,6 +187,14 @@ function mimeTypeForFile(file: File): string {
   if (extension === 'webm') return 'video/webm'
   if (extension === 'mkv') return 'video/x-matroska'
   if (extension === 'avi') return 'video/x-msvideo'
+  if (extension === 'mp3') return 'audio/mpeg'
+  if (extension === 'wav') return 'audio/wav'
+  if (extension === 'm4a') return 'audio/mp4'
+  if (extension === 'aac') return 'audio/aac'
+  if (extension === 'flac') return 'audio/flac'
+  if (extension === 'ogg' || extension === 'oga') return 'audio/ogg'
+  if (extension === 'opus') return 'audio/opus'
+  if (extension === 'wma') return 'audio/x-ms-wma'
   return 'application/octet-stream'
 }
 
@@ -214,6 +224,7 @@ function clipboardFileEntries(clipboard: DataTransfer): ClipboardFileEntry[] {
 function attachmentKindLabel(kind: FileAttachment['kind']): string {
   if (kind === 'image') return '图片'
   if (kind === 'video') return '视频'
+  if (kind === 'audio') return '音频'
   if (kind === 'document') return '文档'
   return '文本'
 }
@@ -244,6 +255,7 @@ function AttachmentBadge({
 }): React.JSX.Element {
   const isImage = attachment.kind === 'image'
   const isVideo = attachment.kind === 'video'
+  const isAudio = attachment.kind === 'audio'
   const [preview, setPreview] = useState<string | null>(null)
   const [previewFailed, setPreviewFailed] = useState(false)
 
@@ -308,7 +320,7 @@ function AttachmentBadge({
       aria-label={`${attachmentKindLabel(attachment.kind)}附件：${attachment.name}`}
     >
       <span className="attachment-badge-icon">
-        {isVideo ? <Film size={14} /> : <FileText size={14} />}
+        {isVideo ? <Film size={14} /> : isAudio ? <Volume2 size={14} /> : <FileText size={14} />}
       </span>
       <span className="attachment-badge-copy">
         <strong>{attachment.name}</strong>
@@ -559,6 +571,7 @@ export function ChatView({
   onOpenSettings,
   onSend,
   onModelChange,
+  onReasoningEffortChange,
   onPermissionChange,
   onGoalChange,
   onPlanModeChange,
@@ -598,6 +611,7 @@ export function ChatView({
   onOpenSettings: (tab?: string) => void
   onSend: (text: string, attachmentIds: string[]) => Promise<boolean>
   onModelChange: (model: string) => void
+  onReasoningEffortChange: (effort: ReasoningEffort | null) => void
   onPermissionChange: (mode: PermissionMode) => void
   onGoalChange: (goal: string | null) => Promise<boolean>
   onPlanModeChange: (enabled: boolean) => void
@@ -700,6 +714,7 @@ export function ChatView({
     providers.find((item) => item.isDefault) ??
     providers[0]
   const currentModel = session?.model ?? provider?.model ?? ''
+  const reasoningEffort = session?.reasoningEffort ?? null
   const modelOptions = new Map<string, string>()
   if (provider) {
     if (provider.models.length === 0) {
@@ -1796,7 +1811,7 @@ export function ChatView({
                     </span>
                     <span>
                       <strong>添加文件</strong>
-                      <small>文本、图片、视频、PDF、Office 文档</small>
+                    <small>文本、图片、音频（MP3/WAV）、视频、PDF、Office 文档</small>
                     </span>
                   </button>
                   <button
@@ -2289,6 +2304,27 @@ export function ChatView({
                         {label}
                       </option>
                     ))}
+                  </select>
+                </label>
+              )}
+              {provider && (
+                <label className="composer-model" title="思考档位由所选模型服务支持；默认不发送该参数">
+                  <select
+                    aria-label="思考档位"
+                    value={reasoningEffort ?? ''}
+                    disabled={!session || busy}
+                    onChange={(event) =>
+                      onReasoningEffortChange((event.target.value || null) as ReasoningEffort | null)
+                    }
+                  >
+                    <option value="">默认思考</option>
+                    <option value="none">不思考</option>
+                    <option value="minimal">最少思考</option>
+                    <option value="low">低思考</option>
+                    <option value="medium">中思考</option>
+                    <option value="high">高思考</option>
+                    <option value="xhigh">更高思考</option>
+                    <option value="max">最大思考</option>
                   </select>
                 </label>
               )}

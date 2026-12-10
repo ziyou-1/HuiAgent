@@ -231,6 +231,7 @@ ${activeAttachments.join('\n')}
   parts.push(
     `## 工具使用
 - 文件修改遵循“文件编辑协议”：读取目标上下文，使用 apply_patch 做最小修改，再运行相关验证。
+- 用户上传音频或要求识别音频时，必须调用 audio_analyze（可省略 attachmentId 使用当前会话最新音频），不要直接声称模型不支持音频。歌曲、音乐或强伴奏先设置 isolateVocals=true；引用歌词前结合原音频核对识别结果。
 - 多步骤、跨文件或耗时任务使用 todo_write 维护进度；开始、切换和完成步骤时及时更新，最终答复前把所有完成项标为 completed。
 - 信息缺失、存在互斥方案或必须由用户决定时，若工具列表提供 ask_user_question，应发起一个结构化问题并等待回答；不要一次提出多个问题，也不要用它代替工具审批。`
   )
@@ -411,8 +412,20 @@ export class AgentContextBuilder {
       withoutActiveTask,
       Math.max(1_000, remaining - activeTaskCost)
     )
+    const activeTaskIndex = activeTask
+      ? recent.findIndex((message) => message.id === activeTask.id)
+      : -1
+    const previousMessageIds = new Set(
+      activeTaskIndex >= 0
+        ? recent.slice(0, activeTaskIndex).map((message) => message.id)
+        : []
+    )
     const anchored = activeTask
-      ? [fitMessageForContext(activeTask), ...trimmed]
+      ? [
+          ...trimmed.filter((message) => previousMessageIds.has(message.id)),
+          fitMessageForContext(activeTask),
+          ...trimmed.filter((message) => !previousMessageIds.has(message.id))
+        ]
       : trimmed
     return {
       system,

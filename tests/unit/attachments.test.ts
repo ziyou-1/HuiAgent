@@ -161,6 +161,25 @@ describe('AttachmentService', () => {
     ).rejects.toThrow()
   })
 
+  it('stages audio files as original attachments', async () => {
+    const directory = await temporaryDirectory()
+    const source = join(directory, 'voice.mp3')
+    const bytes = Buffer.from('fake-mp3-payload')
+    await writeFile(source, bytes)
+    const attachments = service(directory)
+    await attachments.initialize()
+
+    const [staged] = await attachments.ingestPaths([source])
+    expect(staged).toMatchObject({
+      name: 'voice.mp3',
+      kind: 'audio',
+      mimeType: 'audio/mpeg',
+      size: bytes.length
+    })
+    expect(staged?.text).toBeUndefined()
+    expect((await attachments.readStored(staged!)).equals(bytes)).toBe(true)
+  })
+
   it('keeps TypeScript files classified as text, not MPEG transport streams', async () => {
     const directory = await temporaryDirectory()
     const source = join(directory, 'module.ts')
